@@ -1,11 +1,13 @@
-"""Обучение CatBoostRanker на дневных Parquet."""
+"""Обучение групповых ранжировщиков на дневных Parquet."""
 
 import argparse
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from catboost import CatBoostRanker, Pool
@@ -26,7 +28,7 @@ def load_split(
 
     if not train_days or max(train_days) >= validation_day - 1:
         raise ValueError("Между train и validation нужен хотя бы один день")
-    
+
     frames = []
     seen = set()
     columns = [*KEY_COLUMNS, *BASE_FEATURES, "target", "day"]
@@ -53,8 +55,10 @@ def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
     return rows.loc[rows["search_id"].isin(selected)]
 
 
-def make_rank_pool(rows: pd.DataFrame) -> tuple[pd.DataFrame, Pool]:
-    """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
+def make_rank_features(
+    rows: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Подготовить общие признаки в порядке непрерывных групп."""
 
     ordered = rows.sort_values("search_id", kind="stable")
     ordered = ordered.reset_index(drop=True)
@@ -67,6 +71,13 @@ def make_rank_pool(rows: pd.DataFrame) -> tuple[pd.DataFrame, Pool]:
 
     numeric = features.columns.difference(CAT_COLUMNS)
     features[numeric] = features[numeric].astype("float32")
+    return ordered, features
+
+
+def make_rank_pool(rows: pd.DataFrame) -> tuple[pd.DataFrame, Pool]:
+    """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
+
+    ordered, features = make_rank_features(rows)
 
     pool = Pool(
         features,
@@ -78,31 +89,56 @@ def make_rank_pool(rows: pd.DataFrame) -> tuple[pd.DataFrame, Pool]:
     return ordered, pool
 
 
-def choose_trees(
-    model: CatBoostRanker,
-    pool: Pool,
-    rows: pd.DataFrame,
-    period: int,
-    threads: int,
+def make_lambdarank_data(
+    train: pd.DataFrame, validation: pd.DataFrame
+) -> tuple[lgb.Dataset, pd.DataFrame, pd.DataFrame]:
+    """Собрать Dataset и применить категории train к оценочным признакам."""
+
+    train_rows, train_features = make_rank_features(train)
+    validation_rows, validation_features = make_rank_features(validation)
+    group_sizes = train_rows.groupby("search_id", sort=False).size()
+
+    for column in CAT_COLUMNS:
+        train_features[column] = train_features[column].astype("category")
+        dtype = train_features[column].dtype
+        values = validation_features[column]
+        validation_features[column] = values.where(
+            values.isin(dtype.categories)
+        ).astype(dtype)
+
+    dataset = lgb.Dataset(
+        train_features,
+        label=train_rows["target"].to_numpy(dtype=np.int32),
+        group=group_sizes.to_numpy(dtype=np.int32),
+        categorical_feature=list(CAT_COLUMNS),
+    )
+
+    return dataset, validation_rows, validation_features
+
+
+def evaluate_prefixes(
+    rows: pd.DataFrame, predictions: Iterable[tuple[int, np.ndarray]]
 ) -> list[dict]:
     """Проверить несколько префиксов модели по официальной метрике."""
 
-    iterations = model.tree_count_
-    counts = [*range(period, iterations, period), iterations]
     curve = []
-    predictions = model.staged_predict(
-        pool, eval_period=period, thread_count=threads
-    )
-    for count, scores in zip(counts, predictions, strict=True):
+    for count, scores in predictions:
         score = ndcg_at_10(rows.assign(score=scores))
         if not np.isfinite(score) or not np.isfinite(scores).all():
             raise ValueError("Некорректная метрика или прогноз модели")
         curve.append({"trees": count, "ndcg_at_10": score})
+
     return curve
 
 
 def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    model_name = config["model"]
+
+    if model_name not in {"CatBoostRanker", "LightGBM LambdaRank"}:
+        raise ValueError(f"Неизвестный ранжировщик: {model_name}")
+    
+    use_lightgbm = model_name == "LightGBM LambdaRank"
     split = next(
         part for part in config["splits"]
         if part["validation_day"] == validation_day
@@ -112,7 +148,7 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     output = root / f"day-{validation_day}"
     if output.exists():
         raise FileExistsError(output)
-    
+
     train_days = split["train_days"]
     train_cache = Path(config["prepared_train"])
     train, validation = load_split(train_cache, train_days, validation_day)
@@ -138,8 +174,13 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         selection = json.loads(selected.read_text(encoding="utf-8"))
         params["iterations"] = selection["trees"]
 
-    _, train_pool = make_rank_pool(train)
-    ordered, validation_pool = make_rank_pool(validation)
+    if use_lightgbm:
+        train_data, ordered, validation_data = make_lambdarank_data(
+            train, validation
+        )
+    else:
+        _, train_data = make_rank_pool(train)
+        ordered, validation_data = make_rank_pool(validation)
     keys = list(KEY_COLUMNS)
     evaluation = ordered[[*keys, "target"]]
     baseline_root = Path(config["baseline_artifacts"])
@@ -154,7 +195,7 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
 
     if not np.array_equal(baseline["score"], ordered["pctr"]):
         raise ValueError("Прогноз E001 не совпадает с pctr на тех же парах")
-    
+
     baseline_score = ndcg_at_10(evaluation.assign(score=baseline["score"]))
 
     print(
@@ -162,28 +203,62 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         flush=True,
     )
 
-    model = CatBoostRanker(**params)
     started = perf_counter()
-    model.fit(train_pool)
+    if use_lightgbm:
+        lgb_params = params.copy()
+        iterations = lgb_params.pop("iterations")
+        num_threads = lgb_params["num_threads"]
+        model = lgb.train(lgb_params, train_data, num_boost_round=iterations)
+        fitted_trees = model.current_iteration()
+    else:
+        model = CatBoostRanker(**params)
+        model.fit(train_data)
+        fitted_trees = model.tree_count_
     training_seconds = perf_counter() - started
-    del train_pool
+    del train_data
 
-    threads = params["thread_count"]
+    trees = fitted_trees
     curve = []
 
     if validation_day == config["selection_day"]:
         selection_setup = config["pilot"] if pilot else config
         period = selection_setup["evaluation_period"]
-        curve = choose_trees(
-            model, validation_pool, evaluation, period, threads
-        )
+        counts = [*range(period, fitted_trees, period), fitted_trees]
+        if use_lightgbm:
+            prefixes = (
+                (
+                    count,
+                    model.predict(
+                        validation_data,
+                        num_iteration=count,
+                        num_threads=num_threads,
+                    ),
+                )
+                for count in counts
+            )
+        else:
+            staged = model.staged_predict(
+                validation_data,
+                eval_period=period,
+                thread_count=params["thread_count"],
+            )
+            prefixes = zip(counts, staged, strict=True)
+        curve = evaluate_prefixes(evaluation, prefixes)
         # При равной метрике оставляем меньшее число деревьев.
-        best = max(curve, key=lambda point: point["ndcg_at_10"])
-        model.shrink(best["trees"])
+        trees = max(curve, key=lambda point: point["ndcg_at_10"])["trees"]
 
-    scores = model.predict(validation_pool, thread_count=threads)
+    if use_lightgbm:
+        scores = model.predict(
+            validation_data, num_iteration=trees, num_threads=num_threads
+        )
+    else:
+        if trees < fitted_trees:
+            model.shrink(trees)
+        scores = model.predict(
+            validation_data, thread_count=params["thread_count"]
+        )
     score = ndcg_at_10(evaluation.assign(score=scores))
-    
+
     if not np.isfinite(scores).all() or not np.isfinite(score):
         raise ValueError("Некорректная метрика или прогноз модели")
     if not np.isfinite(baseline_score):
@@ -200,8 +275,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         "validation_rows": len(ordered),
         "validation_searches": int(ordered["search_id"].nunique()),
         "evaluated_searches": int(evaluated_searches),
-        "trees": model.tree_count_,
-        "fitted_iterations": params["iterations"],
+        "trees": trees,
+        "fitted_iterations": fitted_trees,
         "ndcg_at_10": score,
         "baseline_ndcg_at_10": baseline_score,
         "delta_ndcg": score - baseline_score,
@@ -210,14 +285,20 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     }
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    
+
     with TemporaryDirectory(dir=output.parent) as temp:
         staging = Path(temp) / "result"
         staging.mkdir()
-        model.save_model(staging / "model.cbm")
+        if use_lightgbm:
+            model_path = staging / "model.txt"
+            model.save_model(model_path, num_iteration=trees)
+            loaded_params = lgb.Booster(model_file=model_path).params
+            resolved_params = loaded_params | params
+        else:
+            model.save_model(staging / "model.cbm")
+            resolved_params = model.get_all_params() | params
         predictions = ordered[keys].assign(score=scores)
         predictions.to_parquet(staging / "predictions.parquet", index=False)
-        resolved_params = model.get_all_params() | params
         for name, value in (("metrics", metrics), ("config", resolved_params)):
             (staging / f"{name}.json").write_text(
                 json.dumps(value, indent=2) + "\n", encoding="utf-8"
