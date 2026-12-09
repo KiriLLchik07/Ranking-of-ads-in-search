@@ -1,0 +1,7 @@
+catboost==1.2.10
+lightgbm==4.7.0
+numpy==2.4.6
+pandas==3.1.2
+pyarrow==26.0.1
+scikit-learn==1.9.1
+pytest==9.2.0

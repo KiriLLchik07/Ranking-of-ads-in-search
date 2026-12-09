@@ -1,0 +1,1 @@
+experiment_id,model,hypothesis,features,train_days,validation_day,ndcg_at_10,baseline_id,delta_ndcg,training_time,artifact_path,git_commit,submission_id,platform_score,conclusion

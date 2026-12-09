@@ -1,0 +1,15 @@
+/data/
+/.venv/
+
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
+catboost_info/
+
+*.cbm
+*.joblib
+*.pkl
+*.pt
+*.pth
+*.onnx
+*.safetensors
