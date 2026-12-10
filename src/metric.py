@@ -13,12 +13,8 @@ def _discounted_gain(ranked: pd.DataFrame) -> pd.Series:
     return gains.groupby(top["search_id"], sort=False).sum()
 
 
-def ndcg_at_10(predictions: pd.DataFrame) -> float:
-    """Возвращает средний NDCG@10 по выдачам с положительной меткой.
-
-    Ожидаются столбцы search_id, item_id, score и target. Если выдач
-    с положительной меткой нет, вернуть NaN.
-    """
+def ndcg_by_search(predictions: pd.DataFrame) -> pd.Series:
+    """Вернуть NDCG@10 каждой выдачи с действием по ключу search_id."""
     rows = predictions[["search_id", "item_id", "score", "target"]]
     rows = rows.assign(item_id=rows["item_id"].astype("string"))
     ranked = rows.sort_values(["score", "item_id"], ascending=[False, True])
@@ -27,4 +23,10 @@ def ndcg_at_10(predictions: pd.DataFrame) -> float:
     dcg = _discounted_gain(ranked)
     idcg = _discounted_gain(ideal)
     positive = idcg[idcg.gt(0)]
-    return float(dcg.reindex(positive.index).div(positive).mean())
+    return dcg.reindex(positive.index).div(positive)
+
+
+def ndcg_at_10(predictions: pd.DataFrame) -> float:
+    """Средний NDCG@10 по выдачам с действием, NaN для пустого среднего."""
+    
+    return float(ndcg_by_search(predictions).mean())
