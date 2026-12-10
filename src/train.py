@@ -28,6 +28,24 @@ CAT_COLUMNS = ("category", "location_id")
 MISSING_CATEGORY = "__missing__"
 
 
+def load_day(
+    cache: Path, day: int, columns: list[str], seen: set[str]
+) -> pd.DataFrame:
+    """Загрузить один день и проверить целостность выдач."""
+    rows = pd.read_parquet(
+        cache / f"day-{day}.parquet", columns=[*columns, "day"]
+    )
+    if rows.empty or not rows["day"].eq(day).fillna(False).all():
+        raise ValueError(f"Некорректный состав строк для дня {day}")
+    searches = set(rows["search_id"])
+    if not seen.isdisjoint(searches):
+        raise ValueError("Одна выдача встретилась в нескольких днях")
+    seen.update(searches)
+    if "target" in rows and not rows["target"].isin([0, 1, 3]).all():
+        raise ValueError("Ожидаются исходные метки 0, 1 и 3")
+    return rows.drop(columns="day")
+
+
 def load_split(
     cache: Path,
     train_days: list[int],
@@ -43,25 +61,22 @@ def load_split(
 
     frames = []
     seen = set()
-    columns = [*KEY_COLUMNS, *BASE_FEATURES, "target", "day"]
+    columns = [*KEY_COLUMNS, *BASE_FEATURES, "target"]
     if include_history:
         columns.extend(HISTORY_COLUMNS)
     if include_text:
         columns.extend(TEXT_COLUMNS)
 
     for day in [*train_days, validation_day]:
-        rows = pd.read_parquet(cache / f"day-{day}.parquet", columns=columns)
-        if rows.empty or not rows["day"].eq(day).fillna(False).all():
-            raise ValueError(f"Некорректный состав строк для дня {day}")
-        searches = set(rows["search_id"])
-        if not seen.isdisjoint(searches):
-            raise ValueError("Одна выдача встретилась в нескольких днях")
-        seen.update(searches)
-        if not rows["target"].isin([0, 1, 3]).all():
-            raise ValueError("Ожидаются исходные метки 0, 1 и 3")
-        frames.append(rows.drop(columns="day"))
+        frames.append(load_day(cache, day, columns, seen))
 
     return pd.concat(frames[:-1], ignore_index=True), frames[-1]
+
+
+def informative_searches(rows: pd.DataFrame) -> pd.DataFrame:
+    """Оставить целые выдачи, в которых разные веса действий."""
+    labels = rows.groupby("search_id", sort=False)["target"]
+    return rows.loc[labels.transform("min").ne(labels.transform("max"))]
 
 
 def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
@@ -116,14 +131,17 @@ def make_rank_pool(
     if feature_names is not None:
         features = features[feature_names]
 
-    pool = Pool(
+    return ordered, catboost_pool(ordered, features)
+
+
+def catboost_pool(rows: pd.DataFrame, features: pd.DataFrame) -> Pool:
+    """Передать в CatBoost матрицу, метки и группы в одном порядке."""
+    return Pool(
         features,
-        label=ordered["target"].to_numpy(dtype=np.float32),
-        group_id=ordered["search_id"].astype("string").tolist(),
+        label=rows["target"].to_numpy(dtype=np.float32),
+        group_id=rows["search_id"].astype("string").tolist(),
         cat_features=[name for name in CAT_COLUMNS if name in features],
     )
-
-    return ordered, pool
 
 
 def make_lambdarank_data(
@@ -205,8 +223,7 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
     # Отбор касается только train и сохраняет все строки оставшихся выдач.
     train_rows_before_filter = len(train)
-    labels = train.groupby("search_id", sort=False)["target"]
-    train = train.loc[labels.transform("min").ne(labels.transform("max"))]
+    train = informative_searches(train)
     params = config["model_parameters"].copy()
 
     if pilot:
