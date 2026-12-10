@@ -21,6 +21,7 @@ from src.history_features import (
 )
 from src.metric import ndcg_at_10
 from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
+from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
 
 
 CAT_COLUMNS = ("category", "location_id")
@@ -75,6 +76,7 @@ def make_rank_features(
     *,
     include_history: bool = False,
     include_text: bool = False,
+    include_tfidf: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Подготовить общие признаки в порядке непрерывных групп."""
 
@@ -87,6 +89,8 @@ def make_rank_features(
     if include_text:
         text = build_text_features(ordered)
         features = pd.concat([features, text], axis=1)
+    if include_tfidf:
+        features[TFIDF_FEATURE] = ordered[TFIDF_FEATURE]
 
     for column in CAT_COLUMNS:
         features[column] = (
@@ -106,7 +110,8 @@ def make_rank_pool(
     include_history = not set(HISTORY_FEATURES).isdisjoint(feature_names or ())
     include_text = not set(TEXT_FEATURES).isdisjoint(feature_names or ())
     ordered, features = make_rank_features(
-        rows, include_history=include_history, include_text=include_text
+        rows, include_history=include_history, include_text=include_text,
+        include_tfidf=TFIDF_FEATURE in (feature_names or ()),
     )
     if feature_names is not None:
         features = features[feature_names]
@@ -190,9 +195,11 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     include_text = not use_lightgbm and not set(TEXT_FEATURES).isdisjoint(
         feature_names or ()
     )
+    include_tfidf = not use_lightgbm and TFIDF_FEATURE in (feature_names or ())
     train, validation = load_split(
         train_cache, train_days, validation_day,
-        include_history=include_history, include_text=include_text,
+        include_history=include_history,
+        include_text=include_text or include_tfidf,
     )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
@@ -210,6 +217,12 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             validation, setup["validation_searches"], seed
         )
         params["iterations"] = setup["iterations"]
+
+    if include_tfidf:
+        train, validation, tfidf_info = load_or_build_tfidf(
+            train, validation, config["tfidf"]
+        )
+        print(f"TF-IDF: {tfidf_info}", flush=True)
 
     if validation_day != config["selection_day"]:
         selected = root / f"day-{config['selection_day']}" / "metrics.json"
@@ -329,6 +342,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         "training_seconds": training_seconds,
         "selection_curve": curve,
     }
+    if include_tfidf:
+        metrics["tfidf"] = tfidf_info
 
     output.parent.mkdir(parents=True, exist_ok=True)
 
