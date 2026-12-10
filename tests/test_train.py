@@ -29,6 +29,10 @@ def test_rank_pool_keeps_groups_and_original_labels_aligned() -> None:
     assert [names[index] for index in pool.get_cat_feature_indices()] == [
         "category", "location_id"
     ]
+    _, control = make_rank_pool(rows, ["pctr"])
+    assert control.get_feature_names() == ["pctr"]
+    assert control.get_cat_feature_indices() == []
+    assert control.get_label().tolist() == pool.get_label().tolist()
 
 
 def test_lambdarank_uses_group_sizes_and_training_categories() -> None:

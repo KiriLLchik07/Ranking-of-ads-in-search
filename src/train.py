@@ -74,16 +74,20 @@ def make_rank_features(
     return ordered, features
 
 
-def make_rank_pool(rows: pd.DataFrame) -> tuple[pd.DataFrame, Pool]:
+def make_rank_pool(
+    rows: pd.DataFrame, feature_names: list[str] | None = None
+) -> tuple[pd.DataFrame, Pool]:
     """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
 
     ordered, features = make_rank_features(rows)
+    if feature_names is not None:
+        features = features[feature_names]
 
     pool = Pool(
         features,
         label=ordered["target"].to_numpy(dtype=np.float32),
         group_id=ordered["search_id"].astype("string").tolist(),
-        cat_features=list(CAT_COLUMNS),
+        cat_features=[name for name in CAT_COLUMNS if name in features],
     )
 
     return ordered, pool
@@ -179,8 +183,10 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             train, validation
         )
     else:
-        _, train_data = make_rank_pool(train)
-        ordered, validation_data = make_rank_pool(validation)
+        _, train_data = make_rank_pool(train, config.get("features"))
+        ordered, validation_data = make_rank_pool(
+            validation, config.get("features")
+        )
     keys = list(KEY_COLUMNS)
     evaluation = ordered[[*keys, "target"]]
     baseline_root = Path(config["baseline_artifacts"])
