@@ -20,10 +20,30 @@ from src.history_features import (
     build_history_features,
 )
 from src.metric import ndcg_at_10
+from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
+from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
 
 
 CAT_COLUMNS = ("category", "location_id")
 MISSING_CATEGORY = "__missing__"
+
+
+def load_day(
+    cache: Path, day: int, columns: list[str], seen: set[str]
+) -> pd.DataFrame:
+    """Загрузить один день и проверить целостность выдач."""
+    rows = pd.read_parquet(
+        cache / f"day-{day}.parquet", columns=[*columns, "day"]
+    )
+    if rows.empty or not rows["day"].eq(day).fillna(False).all():
+        raise ValueError(f"Некорректный состав строк для дня {day}")
+    searches = set(rows["search_id"])
+    if not seen.isdisjoint(searches):
+        raise ValueError("Одна выдача встретилась в нескольких днях")
+    seen.update(searches)
+    if "target" in rows and not rows["target"].isin([0, 1, 3]).all():
+        raise ValueError("Ожидаются исходные метки 0, 1 и 3")
+    return rows.drop(columns="day")
 
 
 def load_split(
@@ -32,6 +52,7 @@ def load_split(
     validation_day: int,
     *,
     include_history: bool = False,
+    include_text: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Загрузить разбиение с пропуском дня и целыми выдачами."""
 
@@ -40,23 +61,22 @@ def load_split(
 
     frames = []
     seen = set()
-    columns = [*KEY_COLUMNS, *BASE_FEATURES, "target", "day"]
+    columns = [*KEY_COLUMNS, *BASE_FEATURES, "target"]
     if include_history:
         columns.extend(HISTORY_COLUMNS)
+    if include_text:
+        columns.extend(TEXT_COLUMNS)
 
     for day in [*train_days, validation_day]:
-        rows = pd.read_parquet(cache / f"day-{day}.parquet", columns=columns)
-        if rows.empty or not rows["day"].eq(day).fillna(False).all():
-            raise ValueError(f"Некорректный состав строк для дня {day}")
-        searches = set(rows["search_id"])
-        if not seen.isdisjoint(searches):
-            raise ValueError("Одна выдача встретилась в нескольких днях")
-        seen.update(searches)
-        if not rows["target"].isin([0, 1, 3]).all():
-            raise ValueError("Ожидаются исходные метки 0, 1 и 3")
-        frames.append(rows.drop(columns="day"))
+        frames.append(load_day(cache, day, columns, seen))
 
     return pd.concat(frames[:-1], ignore_index=True), frames[-1]
+
+
+def informative_searches(rows: pd.DataFrame) -> pd.DataFrame:
+    """Оставить целые выдачи, в которых разные веса действий."""
+    labels = rows.groupby("search_id", sort=False)["target"]
+    return rows.loc[labels.transform("min").ne(labels.transform("max"))]
 
 
 def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
@@ -67,7 +87,11 @@ def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
 
 
 def make_rank_features(
-    rows: pd.DataFrame, *, include_history: bool = False
+    rows: pd.DataFrame,
+    *,
+    include_history: bool = False,
+    include_text: bool = False,
+    include_tfidf: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Подготовить общие признаки в порядке непрерывных групп."""
 
@@ -77,6 +101,11 @@ def make_rank_features(
     if include_history:
         history = build_history_features(ordered)
         features = pd.concat([features, history], axis=1)
+    if include_text:
+        text = build_text_features(ordered)
+        features = pd.concat([features, text], axis=1)
+    if include_tfidf:
+        features[TFIDF_FEATURE] = ordered[TFIDF_FEATURE]
 
     for column in CAT_COLUMNS:
         features[column] = (
@@ -94,18 +123,25 @@ def make_rank_pool(
     """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
 
     include_history = not set(HISTORY_FEATURES).isdisjoint(feature_names or ())
-    ordered, features = make_rank_features(rows, include_history=include_history)
+    include_text = not set(TEXT_FEATURES).isdisjoint(feature_names or ())
+    ordered, features = make_rank_features(
+        rows, include_history=include_history, include_text=include_text,
+        include_tfidf=TFIDF_FEATURE in (feature_names or ()),
+    )
     if feature_names is not None:
         features = features[feature_names]
 
-    pool = Pool(
+    return ordered, catboost_pool(ordered, features)
+
+
+def catboost_pool(rows: pd.DataFrame, features: pd.DataFrame) -> Pool:
+    """Передать в CatBoost матрицу, метки и группы в одном порядке."""
+    return Pool(
         features,
-        label=ordered["target"].to_numpy(dtype=np.float32),
-        group_id=ordered["search_id"].astype("string").tolist(),
+        label=rows["target"].to_numpy(dtype=np.float32),
+        group_id=rows["search_id"].astype("string").tolist(),
         cat_features=[name for name in CAT_COLUMNS if name in features],
     )
-
-    return ordered, pool
 
 
 def make_lambdarank_data(
@@ -174,15 +210,20 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     include_history = not use_lightgbm and not set(HISTORY_FEATURES).isdisjoint(
         feature_names or ()
     )
+    include_text = not use_lightgbm and not set(TEXT_FEATURES).isdisjoint(
+        feature_names or ()
+    )
+    include_tfidf = not use_lightgbm and TFIDF_FEATURE in (feature_names or ())
     train, validation = load_split(
-        train_cache, train_days, validation_day, include_history=include_history
+        train_cache, train_days, validation_day,
+        include_history=include_history,
+        include_text=include_text or include_tfidf,
     )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
     # Отбор касается только train и сохраняет все строки оставшихся выдач.
     train_rows_before_filter = len(train)
-    labels = train.groupby("search_id", sort=False)["target"]
-    train = train.loc[labels.transform("min").ne(labels.transform("max"))]
+    train = informative_searches(train)
     params = config["model_parameters"].copy()
 
     if pilot:
@@ -193,6 +234,12 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             validation, setup["validation_searches"], seed
         )
         params["iterations"] = setup["iterations"]
+
+    if include_tfidf:
+        train, validation, tfidf_info = load_or_build_tfidf(
+            train, validation, config["tfidf"]
+        )
+        print(f"TF-IDF: {tfidf_info}", flush=True)
 
     if validation_day != config["selection_day"]:
         selected = root / f"day-{config['selection_day']}" / "metrics.json"
@@ -312,6 +359,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         "training_seconds": training_seconds,
         "selection_curve": curve,
     }
+    if include_tfidf:
+        metrics["tfidf"] = tfidf_info
 
     output.parent.mkdir(parents=True, exist_ok=True)
 
