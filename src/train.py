@@ -209,6 +209,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     keys = list(KEY_COLUMNS)
     evaluation = ordered[[*keys, "target"]]
     baseline_root = Path(config["baseline_artifacts"])
+    if pilot and "pilot_baseline_artifacts" in config:
+        baseline_root = Path(config["pilot_baseline_artifacts"])
     baseline = pd.read_parquet(
         baseline_root / f"day-{validation_day}" / "predictions.parquet"
     )
@@ -218,7 +220,9 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         baseline = baseline.loc[selected_searches]
     baseline = align_predictions(ordered[keys], baseline)
 
-    if not np.array_equal(baseline["score"], ordered["pctr"]):
+    if config["baseline_id"] == "E001" and not np.array_equal(
+        baseline["score"], ordered["pctr"]
+    ):
         raise ValueError("Прогноз E001 не совпадает с pctr на тех же парах")
 
     baseline_score = ndcg_at_10(evaluation.assign(score=baseline["score"]))
@@ -287,7 +291,7 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     if not np.isfinite(scores).all() or not np.isfinite(score):
         raise ValueError("Некорректная метрика или прогноз модели")
     if not np.isfinite(baseline_score):
-        raise ValueError("Некорректная метрика E001")
+        raise ValueError(f"Некорректная метрика {config['baseline_id']}")
 
     positive = ordered["target"].gt(0)
     evaluated_searches = ordered.loc[positive, "search_id"].nunique()
