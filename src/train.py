@@ -20,6 +20,7 @@ from src.history_features import (
     build_history_features,
 )
 from src.metric import ndcg_at_10
+from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
 
 
 CAT_COLUMNS = ("category", "location_id")
@@ -32,6 +33,7 @@ def load_split(
     validation_day: int,
     *,
     include_history: bool = False,
+    include_text: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Загрузить разбиение с пропуском дня и целыми выдачами."""
 
@@ -43,6 +45,8 @@ def load_split(
     columns = [*KEY_COLUMNS, *BASE_FEATURES, "target", "day"]
     if include_history:
         columns.extend(HISTORY_COLUMNS)
+    if include_text:
+        columns.extend(TEXT_COLUMNS)
 
     for day in [*train_days, validation_day]:
         rows = pd.read_parquet(cache / f"day-{day}.parquet", columns=columns)
@@ -67,7 +71,10 @@ def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
 
 
 def make_rank_features(
-    rows: pd.DataFrame, *, include_history: bool = False
+    rows: pd.DataFrame,
+    *,
+    include_history: bool = False,
+    include_text: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Подготовить общие признаки в порядке непрерывных групп."""
 
@@ -77,6 +84,9 @@ def make_rank_features(
     if include_history:
         history = build_history_features(ordered)
         features = pd.concat([features, history], axis=1)
+    if include_text:
+        text = build_text_features(ordered)
+        features = pd.concat([features, text], axis=1)
 
     for column in CAT_COLUMNS:
         features[column] = (
@@ -94,7 +104,10 @@ def make_rank_pool(
     """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
 
     include_history = not set(HISTORY_FEATURES).isdisjoint(feature_names or ())
-    ordered, features = make_rank_features(rows, include_history=include_history)
+    include_text = not set(TEXT_FEATURES).isdisjoint(feature_names or ())
+    ordered, features = make_rank_features(
+        rows, include_history=include_history, include_text=include_text
+    )
     if feature_names is not None:
         features = features[feature_names]
 
@@ -174,8 +187,12 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     include_history = not use_lightgbm and not set(HISTORY_FEATURES).isdisjoint(
         feature_names or ()
     )
+    include_text = not use_lightgbm and not set(TEXT_FEATURES).isdisjoint(
+        feature_names or ()
+    )
     train, validation = load_split(
-        train_cache, train_days, validation_day, include_history=include_history
+        train_cache, train_days, validation_day,
+        include_history=include_history, include_text=include_text,
     )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
