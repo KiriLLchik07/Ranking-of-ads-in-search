@@ -14,6 +14,11 @@ from catboost import CatBoostRanker, Pool
 
 from pack_submission import align_predictions
 from src.features import BASE_FEATURES, KEY_COLUMNS, build_features
+from src.history_features import (
+    HISTORY_COLUMNS,
+    HISTORY_FEATURES,
+    build_history_features,
+)
 from src.metric import ndcg_at_10
 
 
@@ -22,7 +27,11 @@ MISSING_CATEGORY = "__missing__"
 
 
 def load_split(
-    cache: Path, train_days: list[int], validation_day: int
+    cache: Path,
+    train_days: list[int],
+    validation_day: int,
+    *,
+    include_history: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Загрузить разбиение с пропуском дня и целыми выдачами."""
 
@@ -32,6 +41,8 @@ def load_split(
     frames = []
     seen = set()
     columns = [*KEY_COLUMNS, *BASE_FEATURES, "target", "day"]
+    if include_history:
+        columns.extend(HISTORY_COLUMNS)
 
     for day in [*train_days, validation_day]:
         rows = pd.read_parquet(cache / f"day-{day}.parquet", columns=columns)
@@ -56,13 +67,16 @@ def sample_searches(rows: pd.DataFrame, count: int, seed: int) -> pd.DataFrame:
 
 
 def make_rank_features(
-    rows: pd.DataFrame,
+    rows: pd.DataFrame, *, include_history: bool = False
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Подготовить общие признаки в порядке непрерывных групп."""
 
     ordered = rows.sort_values("search_id", kind="stable")
     ordered = ordered.reset_index(drop=True)
     features = build_features(ordered).drop(columns=list(KEY_COLUMNS))
+    if include_history:
+        history = build_history_features(ordered)
+        features = pd.concat([features, history], axis=1)
 
     for column in CAT_COLUMNS:
         features[column] = (
@@ -79,7 +93,8 @@ def make_rank_pool(
 ) -> tuple[pd.DataFrame, Pool]:
     """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
 
-    ordered, features = make_rank_features(rows)
+    include_history = not set(HISTORY_FEATURES).isdisjoint(feature_names or ())
+    ordered, features = make_rank_features(rows, include_history=include_history)
     if feature_names is not None:
         features = features[feature_names]
 
@@ -155,7 +170,13 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
 
     train_days = split["train_days"]
     train_cache = Path(config["prepared_train"])
-    train, validation = load_split(train_cache, train_days, validation_day)
+    feature_names = config.get("features")
+    include_history = not use_lightgbm and not set(HISTORY_FEATURES).isdisjoint(
+        feature_names or ()
+    )
+    train, validation = load_split(
+        train_cache, train_days, validation_day, include_history=include_history
+    )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
     # Отбор касается только train и сохраняет все строки оставшихся выдач.
@@ -183,10 +204,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             train, validation
         )
     else:
-        _, train_data = make_rank_pool(train, config.get("features"))
-        ordered, validation_data = make_rank_pool(
-            validation, config.get("features")
-        )
+        _, train_data = make_rank_pool(train, feature_names)
+        ordered, validation_data = make_rank_pool(validation, feature_names)
     keys = list(KEY_COLUMNS)
     evaluation = ordered[[*keys, "target"]]
     baseline_root = Path(config["baseline_artifacts"])
