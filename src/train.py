@@ -19,6 +19,7 @@ from src.history_features import (
     HISTORY_FEATURES,
     build_history_features,
 )
+from src.idf_features import IDF_COVERAGE, load_or_build_idf_coverage
 from src.metric import ndcg_at_10
 from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
 from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
@@ -129,6 +130,8 @@ def make_rank_pool(
         include_tfidf=TFIDF_FEATURE in (feature_names or ()),
     )
     if feature_names is not None:
+        if IDF_COVERAGE in feature_names:
+            features[IDF_COVERAGE] = ordered[IDF_COVERAGE]
         features = features[feature_names]
 
     return ordered, catboost_pool(ordered, features)
@@ -214,15 +217,17 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         feature_names or ()
     )
     include_tfidf = not use_lightgbm and TFIDF_FEATURE in (feature_names or ())
+    include_idf = not use_lightgbm and IDF_COVERAGE in (feature_names or ())
     train, validation = load_split(
         train_cache, train_days, validation_day,
         include_history=include_history,
-        include_text=include_text or include_tfidf,
+        include_text=include_text or include_tfidf or include_idf,
     )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
     # Отбор касается только train и сохраняет все строки оставшихся выдач.
     train_rows_before_filter = len(train)
+    idf_titles = train["title"] if include_idf and not pilot else None
     train = informative_searches(train)
     params = config["model_parameters"].copy()
 
@@ -240,6 +245,14 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             train, validation, config["tfidf"]
         )
         print(f"TF-IDF: {tfidf_info}", flush=True)
+
+    if include_idf:
+        train, validation, idf_info = load_or_build_idf_coverage(
+            train["title"] if idf_titles is None else idf_titles,
+            train, validation, Path(config["idf_coverage"]["cache_root"]),
+        )
+        del idf_titles
+        print(f"IDF: {idf_info}", flush=True)
 
     if validation_day != config["selection_day"]:
         selected = root / f"day-{config['selection_day']}" / "metrics.json"
@@ -361,6 +374,8 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     }
     if include_tfidf:
         metrics["tfidf"] = tfidf_info
+    if include_idf:
+        metrics["idf_coverage"] = idf_info
 
     output.parent.mkdir(parents=True, exist_ok=True)
 
