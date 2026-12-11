@@ -20,7 +20,7 @@ from src.history_features import (
     build_history_features,
 )
 from src.idf_features import IDF_COVERAGE, load_or_build_idf_coverage
-from src.metric import ndcg_at_10
+from src.metric import ndcg_at_10, ndcg_by_search
 from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
 from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
 
@@ -175,15 +175,19 @@ def make_lambdarank_data(
 
 
 def evaluate_prefixes(
-    rows: pd.DataFrame, predictions: Iterable[tuple[int, np.ndarray]]
+    rows: pd.DataFrame, predictions: Iterable[tuple[int, np.ndarray]],
+    by_search: dict[int, pd.Series] | None = None,
 ) -> list[dict]:
     """Проверить несколько префиксов модели по официальной метрике."""
 
     curve = []
     for count, scores in predictions:
-        score = ndcg_at_10(rows.assign(score=scores))
+        values = ndcg_by_search(rows.assign(score=scores))
+        score = float(values.mean())
         if not np.isfinite(score) or not np.isfinite(scores).all():
             raise ValueError("Некорректная метрика или прогноз модели")
+        if by_search is not None:
+            by_search[count] = values
         curve.append({"trees": count, "ndcg_at_10": score})
 
     return curve
@@ -308,11 +312,20 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
 
     trees = fitted_trees
     curve = []
+    prefix_scores = None
 
     if validation_day == config["selection_day"]:
         selection_setup = config["pilot"] if pilot else config
-        period = selection_setup["evaluation_period"]
-        counts = [*range(period, fitted_trees, period), fitted_trees]
+        counts = selection_setup.get("evaluation_trees")
+        if counts is None:
+            period = selection_setup["evaluation_period"]
+            counts = [*range(period, fitted_trees, period), fitted_trees]
+        else:
+            if counts != sorted(set(counts)) or not counts or not (
+                1 <= counts[0] <= counts[-1] <= fitted_trees
+            ):
+                raise ValueError("Некорректные размеры префиксов")
+            prefix_scores = {0: ndcg_by_search(evaluation.assign(score=baseline["score"]))}
         if use_lightgbm:
             prefixes = (
                 (
@@ -325,6 +338,17 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
                 )
                 for count in counts
             )
+        elif prefix_scores is not None:
+            prefixes = (
+                (
+                    count,
+                    model.predict(
+                        validation_data, ntree_end=count,
+                        thread_count=params["thread_count"],
+                    ),
+                )
+                for count in counts
+            )
         else:
             staged = model.staged_predict(
                 validation_data,
@@ -332,7 +356,7 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
                 thread_count=params["thread_count"],
             )
             prefixes = zip(counts, staged, strict=True)
-        curve = evaluate_prefixes(evaluation, prefixes)
+        curve = evaluate_prefixes(evaluation, prefixes, prefix_scores)
         # При равной метрике оставляем меньшее число деревьев.
         trees = max(curve, key=lambda point: point["ndcg_at_10"])["trees"]
 
@@ -390,6 +414,10 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         else:
             model.save_model(staging / "model.cbm")
             resolved_params = model.get_all_params() | params
+        if prefix_scores is not None:
+            prefix_frame = pd.DataFrame(prefix_scores).rename(columns={0: "baseline"})
+            prefix_frame.columns = prefix_frame.columns.map(str)
+            prefix_frame.to_parquet(staging / "prefix-ndcg-by-search.parquet")
         predictions = ordered[keys].assign(score=scores)
         predictions.to_parquet(staging / "predictions.parquet", index=False)
         for name, value in (("metrics", metrics), ("config", resolved_params)):
