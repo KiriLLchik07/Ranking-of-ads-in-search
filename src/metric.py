@@ -28,5 +28,5 @@ def ndcg_by_search(predictions: pd.DataFrame) -> pd.Series:
 
 def ndcg_at_10(predictions: pd.DataFrame) -> float:
     """Средний NDCG@10 по выдачам с действием, NaN для пустого среднего."""
-    
-    return float(ndcg_by_search(predictions).mean())
+    values = ndcg_by_search(predictions)
+    return float(values.mean()) if not values.empty else float("nan")

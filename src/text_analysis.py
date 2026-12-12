@@ -9,22 +9,16 @@ import numpy as np
 import pandas as pd
 
 from pack_submission import align_predictions
+from src.evaluation import paired_intervals
 from src.features import KEY_COLUMNS
-from src.history_analysis import paired_intervals
 from src.metric import ndcg_by_search
-from src.text_features import normalize_text
+from src.text_features import normalized_queries
 
 
 TEXT_EXPERIMENTS = {
     "E008": "tfidf_gain", "E016": "idf_gain", "E019": "local_idf_gain",
     "E020": "title_coverage_gain", "E021": "bigram_gain",
 }
-
-
-def normalized_queries(queries: pd.Series) -> pd.Series:
-    raw = queries.fillna("")
-    normalized = {value: normalize_text(value)[0] for value in raw.unique()}
-    return raw.map(normalized)
 
 
 def seen_queries(cache: Path, train_days: list[int]) -> set[str]:

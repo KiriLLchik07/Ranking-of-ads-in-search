@@ -11,18 +11,20 @@ import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier, Pool
 
-from pack_submission import align_predictions
+from src.evaluation import baseline_by_search, paired_intervals
 from src.features import BASE_FEATURES, KEY_COLUMNS
-from src.history_analysis import paired_intervals
 from src.history_features import HISTORY_COLUMNS
 from src.metric import ndcg_by_search
+from src.prepare import check_train_source
 from src.text_features import TEXT_COLUMNS
 from src.train import (
     CAT_COLUMNS,
     load_day,
     load_split,
     make_rank_features,
+    model_parameters,
     sample_searches,
+    split_for_day,
 )
 
 
@@ -119,36 +121,18 @@ def prepare_split(
 
 def run_split(config_path: Path, day: int, pilot: bool) -> None:
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    split = next(
-        item for item in config["splits"] if item["validation_day"] == day
-    )
+    split = split_for_day(config, day)
     root = config_path.parent / "pilot" if pilot else config_path.parent
     output = root / f"day-{day}"
     if output.exists():
         raise FileExistsError(output)
+    check_train_source(config)
     names = config["features"]
     train, validation = prepare_split(config, split["train_days"], day, pilot)
-    baseline_root = Path(config["baseline_artifacts"])
-    if pilot:
-        baseline_root = Path(config["pilot_baseline_artifacts"])
-    baseline_path = baseline_root / f"day-{day}" / "predictions.parquet"
-    baseline = pd.read_parquet(baseline_path)
-    if pilot:
-        baseline = baseline.loc[baseline.search_id.isin(validation.search_id)]
     evaluation = validation[LABEL_COLUMNS]
-    aligned = align_predictions(evaluation[KEYS], baseline)
-    baseline_values = ndcg_by_search(evaluation.assign(score=aligned.score))
-    baseline_metrics = json.loads(
-        baseline_path.with_name("metrics.json").read_text(encoding="utf-8")
-    )
-    baseline_score = baseline_values.mean()
-    stored_score = baseline_metrics["ndcg_at_10"]
-    if not np.isclose(baseline_score, stored_score, rtol=0, atol=1e-12):
-        raise ValueError("Метрика сохранённого E007 не совпала")
+    baseline_values = baseline_by_search(config, evaluation, day, pilot)
 
-    params = config["model_parameters"].copy()
-    if pilot:
-        params["iterations"] = config["pilot"]["iterations"]
+    params = model_parameters(config, pilot)
     train_rows = len(train)
     train_searches = train.groupby("search_id", sort=False).target.max()
     zero_searches = int(train_searches.eq(0).sum())

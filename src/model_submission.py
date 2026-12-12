@@ -12,6 +12,7 @@ from catboost import CatBoostRanker, Pool
 from pack_submission import CANDIDATE_KEY, align_predictions
 from src.features import BASE_FEATURES, KEY_COLUMNS
 from src.history_features import HISTORY_COLUMNS
+from src.prepare import check_train_source, file_sha256
 from src.text_features import TEXT_COLUMNS
 from src.train import (
     CAT_COLUMNS,
@@ -19,6 +20,7 @@ from src.train import (
     informative_searches,
     load_day,
     make_rank_features,
+    model_parameters,
     sample_searches,
 )
 
@@ -27,27 +29,63 @@ TRAIN_DAYS = (0, 1, 2, 3, 4)
 TEST_DAYS = (8, 9, 10, 11, 12)
 INPUT_COLUMNS = [*KEY_COLUMNS, *BASE_FEATURES, *HISTORY_COLUMNS, *TEXT_COLUMNS]
 
+# До добавления хеша в fit/metrics.json сохранились два полных прогона и пилот.
+# Копия принятой модели для повторного инференса содержит только model.cbm.
+E007_FULL_HASHES = {
+    "2313b724f8774be3afd187875557827d73408eda511677c803c8856772000e80",
+    "240e09ddcf8ec5118346e076425c04263dec78992795df5477ae4adb1707375e",
+}
+E007_PILOT_HASH = "6c0e699a57d0913061e3e9ea25aa7095823e53b3615c31e4331f6897a4533acb"
+
+
+def load_fitted_model(fit: Path, config: dict, pilot: bool) -> CatBoostRanker:
+    """Проверить происхождение модели до расчёта прогнозов."""
+    path = fit / "model.cbm"
+    digest = file_sha256(path)
+    metrics = fit / "metrics.json"
+    stats = json.loads(metrics.read_bytes()) if metrics.exists() else {}
+    if stats:
+        days = tuple(entry["day"] for entry in stats.get("training_days", []))
+        if (
+            stats.get("experiment_id") != config["experiment_id"]
+            or stats.get("pilot") != pilot
+            or days != TRAIN_DAYS
+        ):
+            raise ValueError("Не совпадают эксперимент, режим или дни обучения")
+
+    if "model_sha256" in stats:
+        verified = digest == stats["model_sha256"]
+    else:
+        known = {E007_PILOT_HASH} if pilot else E007_FULL_HASHES
+        verified = config["experiment_id"] == "E007" and digest in known
+    if not verified:
+        raise ValueError("Не удалось подтвердить SHA-256 сохранённой модели")
+
+    model = CatBoostRanker().load_model(path)
+    params = model_parameters(config, pilot)
+    actual = model.get_params()
+    if (
+        model.feature_names_ != config["features"]
+        or model.tree_count_ != params["iterations"]
+        or any(actual.get(key) != value for key, value in params.items())
+    ):
+        raise ValueError("Модель не соответствует конфигурации")
+    return model
+
 
 def refit_model(
     config: dict, output: Path, pilot: bool, seen: set[str]
 ) -> CatBoostRanker:
     """Обучить модель с зафиксированным числом деревьев."""
     cache = Path(config["prepared_train"])
-    params = config["model_parameters"].copy()
-    if pilot:
-        params["iterations"] = config["pilot"]["iterations"]
     fit = output / "fit"
     if fit.exists():
-        model = CatBoostRanker().load_model(fit / "model.cbm")
-        if (
-            model.feature_names_ != config["features"]
-            or model.tree_count_ != params["iterations"]
-        ):
-            raise ValueError("Модель не соответствует конфигурации")
+        model = load_fitted_model(fit, config, pilot)
         for day in TRAIN_DAYS:
             load_day(cache, day, ["search_id"], seen)
         return model
 
+    params = model_parameters(config, pilot)
     feature_parts = []
     label_parts = []
     day_counts = []
@@ -88,6 +126,7 @@ def refit_model(
         model.save_model(staging / "model.cbm")
         stats = {
             "experiment_id": config["experiment_id"],
+            "model_sha256": file_sha256(staging / "model.cbm"),
             "pilot": pilot,
             "pilot_train_searches_per_day": 256 if pilot else None,
             "training_days": day_counts,
@@ -128,11 +167,15 @@ def predict_test(
 def build_submission(
     config_path: Path, template: Path, output: Path, pilot: bool
 ) -> None:
+    raw_config = config_path.read_bytes()
+    config = json.loads(raw_config)
+    if config["model"] != "CatBoostRanker":
+        raise ValueError("Ожидается конфигурация CatBoostRanker")
+    check_train_source(config)
     output.mkdir(parents=True, exist_ok=True)
     submission_path = output / "submission.csv"
     if submission_path.exists():
         raise FileExistsError(submission_path)
-    raw_config = config_path.read_bytes()
     snapshot = output / "config.json"
     if snapshot.exists():
         if snapshot.read_bytes() != raw_config:
@@ -140,9 +183,6 @@ def build_submission(
     else:
         with snapshot.open("xb") as file:
             file.write(raw_config)
-    config = json.loads(raw_config)
-    if config["model"] != "CatBoostRanker":
-        raise ValueError("Ожидается конфигурация CatBoostRanker")
     seen: set[str] = set()
     model = refit_model(config, output, pilot, seen)
     predictions = predict_test(model, config, pilot, seen)

@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from catboost import CatBoostRanker, Pool
 
-from pack_submission import align_predictions
+from src.evaluation import baseline_by_search
 from src.features import BASE_FEATURES, KEY_COLUMNS, build_features
 from src.history_features import (
     HISTORY_COLUMNS,
@@ -21,6 +21,7 @@ from src.history_features import (
 )
 from src.idf_features import IDF_COVERAGE, load_or_build_idf_coverage
 from src.metric import ndcg_at_10, ndcg_by_search
+from src.prepare import check_train_source
 from src.repeat_features import REPEAT_FEATURES, build_past_pctr
 from src.text_features import (
     EXTRA_TEXT_FEATURES, LOCAL_IDF_COVERAGE, TEXT_COLUMNS, TEXT_FEATURES,
@@ -31,6 +32,20 @@ from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
 
 CAT_COLUMNS = ("category", "location_id")
 MISSING_CATEGORY = "__missing__"
+
+
+def split_for_day(config: dict, day: int) -> dict:
+    for split in config["splits"]:
+        if split["validation_day"] == day:
+            return split
+    raise ValueError(f"В конфигурации нет дня оценки {day}")
+
+
+def model_parameters(config: dict, pilot: bool) -> dict:
+    params = config["model_parameters"].copy()
+    if pilot:
+        params["iterations"] = config["pilot"]["iterations"]
+    return params
 
 
 def load_day(
@@ -133,14 +148,14 @@ def make_rank_pool(
 ) -> tuple[pd.DataFrame, Pool]:
     """Собрать Pool с непрерывными группами и вернуть порядок его строк."""
 
-    include_history = not set(HISTORY_FEATURES).isdisjoint(feature_names or ())
-    include_text = not set(TEXT_FEATURES).isdisjoint(feature_names or ())
+    names = set(feature_names or ())
     ordered, features = make_rank_features(
-        rows, include_history=include_history, include_text=include_text,
-        include_tfidf=TFIDF_FEATURE in (feature_names or ()),
-        include_local_idf=LOCAL_IDF_COVERAGE in (feature_names or ()),
+        rows, include_history=not names.isdisjoint(HISTORY_FEATURES),
+        include_text=not names.isdisjoint(TEXT_FEATURES),
+        include_tfidf=TFIDF_FEATURE in names,
+        include_local_idf=LOCAL_IDF_COVERAGE in names,
         extra_text_features=tuple(
-            name for name in EXTRA_TEXT_FEATURES if name in (feature_names or ())
+            name for name in EXTRA_TEXT_FEATURES if name in names
         ),
     )
     if feature_names is not None:
@@ -200,7 +215,7 @@ def evaluate_prefixes(
     curve = []
     for count, scores in predictions:
         values = ndcg_by_search(rows.assign(score=scores))
-        score = float(values.mean())
+        score = float(values.mean()) if not values.empty else float("nan")
         if not np.isfinite(score) or not np.isfinite(scores).all():
             raise ValueError("Некорректная метрика или прогноз модели")
         if by_search is not None:
@@ -210,235 +225,125 @@ def evaluate_prefixes(
     return curve
 
 
-def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    model_name = config["model"]
-
-    if model_name not in {"CatBoostRanker", "LightGBM LambdaRank"}:
-        raise ValueError(f"Неизвестный ранжировщик: {model_name}")
-    
-    use_lightgbm = model_name == "LightGBM LambdaRank"
-    split = next(
-        part for part in config["splits"]
-        if part["validation_day"] == validation_day
+def prepare_rank_split(
+    config: dict, split: dict, pilot: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Отобрать обучающие выдачи и подготовить признаки, зависящие от разбиения."""
+    cache = Path(config["prepared_train"])
+    check_train_source(config)
+    names = set(config.get("features") or ())
+    text_features = (
+        *TEXT_FEATURES, *EXTRA_TEXT_FEATURES, LOCAL_IDF_COVERAGE,
+        TFIDF_FEATURE, IDF_COVERAGE,
     )
-
-    root = config_path.parent / "pilot" if pilot else config_path.parent
-    output = root / f"day-{validation_day}"
-    if output.exists():
-        raise FileExistsError(output)
-
-    train_days = split["train_days"]
-    train_cache = Path(config["prepared_train"])
-    feature_names = config.get("features")
-    include_history = not use_lightgbm and not set(HISTORY_FEATURES).isdisjoint(
-        feature_names or ()
-    )
-    include_text = not use_lightgbm and not set(TEXT_FEATURES).isdisjoint(
-        feature_names or ()
-    )
-    include_tfidf = not use_lightgbm and TFIDF_FEATURE in (feature_names or ())
-    include_idf = not use_lightgbm and IDF_COVERAGE in (feature_names or ())
-    include_repeat = not use_lightgbm and not set(REPEAT_FEATURES).isdisjoint(feature_names or ())
+    include_repeat = not names.isdisjoint(REPEAT_FEATURES)
     train, validation = load_split(
-        train_cache, train_days, validation_day,
-        include_history=include_history,
+        cache, split["train_days"], split["validation_day"],
+        include_history=not names.isdisjoint(HISTORY_FEATURES),
+        include_text=not names.isdisjoint(text_features),
         keep_day=include_repeat,
-        include_text=(
-            include_text or include_tfidf or include_idf
-            or LOCAL_IDF_COVERAGE in (feature_names or ())
-            or not set(EXTRA_TEXT_FEATURES).isdisjoint(feature_names or ())
-        ),
     )
-
-    # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
-    # Отбор касается только train и сохраняет все строки оставшихся выдач.
-    train_rows_before_filter = len(train)
-    idf_titles = train["title"] if include_idf and not pilot else None
+    info = {"train_rows_before_filter": len(train)}
+    # Для E016 словарь строится до отбора информативных выдач.
+    titles = train["title"] if IDF_COVERAGE in names and not pilot else None
     train = informative_searches(train)
-    params = config["model_parameters"].copy()
-
     if pilot:
         setup = config["pilot"]
-        seed = params["random_seed"]
+        seed = config["model_parameters"]["random_seed"]
         train = sample_searches(train, setup["train_searches"], seed)
-        validation = sample_searches(
-            validation, setup["validation_searches"], seed
-        )
-        params["iterations"] = setup["iterations"]
+        validation = sample_searches(validation, setup["validation_searches"], seed)
 
-    if include_tfidf:
-        train, validation, tfidf_info = load_or_build_tfidf(
+    if TFIDF_FEATURE in names:
+        train, validation, info["tfidf"] = load_or_build_tfidf(
             train, validation, config["tfidf"]
         )
-        print(f"TF-IDF: {tfidf_info}", flush=True)
-
-    if include_idf:
-        train, validation, idf_info = load_or_build_idf_coverage(
-            train["title"] if idf_titles is None else idf_titles,
+    if IDF_COVERAGE in names:
+        train, validation, info["idf_coverage"] = load_or_build_idf_coverage(
+            train["title"] if titles is None else titles,
             train, validation, Path(config["idf_coverage"]["cache_root"]),
         )
-        del idf_titles
-        print(f"IDF: {idf_info}", flush=True)
-
     if include_repeat:
-        train_repeat = build_past_pctr(train, train_cache)
-        if not train_repeat[REPEAT_FEATURES[0]].gt(0).any():
+        past = build_past_pctr(train, cache)
+        if not past[REPEAT_FEATURES[0]].gt(0).any():
             raise ValueError("В обучающих строках нет показов с доступным прошлым контекстом")
-        train = train.join(train_repeat[list(REPEAT_FEATURES)])
-        validation = validation.join(build_past_pctr(validation, train_cache)[list(REPEAT_FEATURES)])
+        train = train.join(past[list(REPEAT_FEATURES)])
+        validation_past = build_past_pctr(validation, cache)
+        validation = validation.join(validation_past[list(REPEAT_FEATURES)])
+    return train, validation, info
 
-    if validation_day != config["selection_day"]:
-        selected = root / f"day-{config['selection_day']}" / "metrics.json"
-        selection = json.loads(selected.read_text(encoding="utf-8"))
-        params["iterations"] = selection["trees"]
 
-    if use_lightgbm:
-        train_data, ordered, validation_data = make_lambdarank_data(
-            train, validation
-        )
+def fit_ranker(
+    data: Pool | lgb.Dataset, params: dict,
+) -> tuple[CatBoostRanker | lgb.Booster, int]:
+    if isinstance(data, lgb.Dataset):
+        options = params.copy()
+        iterations = options.pop("iterations")
+        model = lgb.train(options, data, num_boost_round=iterations)
+        return model, model.current_iteration()
+
+    model = CatBoostRanker(**params)
+    model.fit(data)
+    return model, model.tree_count_
+
+
+def predict_prefix(
+    model: CatBoostRanker | lgb.Booster, data: Pool | pd.DataFrame,
+    trees: int, params: dict,
+) -> np.ndarray:
+    if isinstance(model, lgb.Booster):
+        return model.predict(data, num_iteration=trees, num_threads=params["num_threads"])
+    return model.predict(data, ntree_end=trees, thread_count=params["thread_count"])
+
+
+def select_trees(
+    model: CatBoostRanker | lgb.Booster,
+    data: Pool | pd.DataFrame,
+    evaluation: pd.DataFrame,
+    baseline: pd.Series,
+    params: dict,
+    setup: dict,
+    fitted_trees: int,
+) -> tuple[int, list[dict], dict[int, pd.Series] | None]:
+    """Выбрать префикс по NDCG. При равной метрике оставить меньше деревьев."""
+    counts = setup.get("evaluation_trees")
+    by_search = None
+    if counts is None:
+        period = setup["evaluation_period"]
+        counts = [*range(period, fitted_trees, period), fitted_trees]
     else:
-        _, train_data = make_rank_pool(train, feature_names)
-        ordered, validation_data = make_rank_pool(validation, feature_names)
-    keys = list(KEY_COLUMNS)
-    evaluation = ordered[[*keys, "target"]]
-    baseline_root = Path(config["baseline_artifacts"])
-    if pilot and "pilot_baseline_artifacts" in config:
-        baseline_root = Path(config["pilot_baseline_artifacts"])
-    baseline = pd.read_parquet(
-        baseline_root / f"day-{validation_day}" / "predictions.parquet"
-    )
+        if not counts or counts != sorted(set(counts)) or not (
+            1 <= counts[0] <= counts[-1] <= fitted_trees
+        ):
+            raise ValueError("Некорректные размеры префиксов")
+        by_search = {0: baseline}
 
-    if pilot:
-        selected_searches = baseline["search_id"].isin(ordered["search_id"])
-        baseline = baseline.loc[selected_searches]
-    baseline = align_predictions(ordered[keys], baseline)
-
-    if config["baseline_id"] == "E001" and not np.array_equal(
-        baseline["score"], ordered["pctr"]
-    ):
-        raise ValueError("Прогноз E001 не совпадает с pctr на тех же парах")
-
-    baseline_score = ndcg_at_10(evaluation.assign(score=baseline["score"]))
-
-    print(
-        f"Train: {len(train):,} rows. Validation: {len(ordered):,} rows.",
-        flush=True,
-    )
-
-    started = perf_counter()
-    if use_lightgbm:
-        lgb_params = params.copy()
-        iterations = lgb_params.pop("iterations")
-        num_threads = lgb_params["num_threads"]
-        model = lgb.train(lgb_params, train_data, num_boost_round=iterations)
-        fitted_trees = model.current_iteration()
-    else:
-        model = CatBoostRanker(**params)
-        model.fit(train_data)
-        fitted_trees = model.tree_count_
-    training_seconds = perf_counter() - started
-    del train_data
-
-    trees = fitted_trees
-    curve = []
-    prefix_scores = None
-
-    if validation_day == config["selection_day"]:
-        selection_setup = config["pilot"] if pilot else config
-        counts = selection_setup.get("evaluation_trees")
-        if counts is None:
-            period = selection_setup["evaluation_period"]
-            counts = [*range(period, fitted_trees, period), fitted_trees]
-        else:
-            if counts != sorted(set(counts)) or not counts or not (
-                1 <= counts[0] <= counts[-1] <= fitted_trees
-            ):
-                raise ValueError("Некорректные размеры префиксов")
-            prefix_scores = {0: ndcg_by_search(evaluation.assign(score=baseline["score"]))}
-        if use_lightgbm:
-            prefixes = (
-                (
-                    count,
-                    model.predict(
-                        validation_data,
-                        num_iteration=count,
-                        num_threads=num_threads,
-                    ),
-                )
-                for count in counts
-            )
-        elif prefix_scores is not None:
-            prefixes = (
-                (
-                    count,
-                    model.predict(
-                        validation_data, ntree_end=count,
-                        thread_count=params["thread_count"],
-                    ),
-                )
-                for count in counts
-            )
-        else:
-            staged = model.staged_predict(
-                validation_data,
-                eval_period=period,
-                thread_count=params["thread_count"],
-            )
-            prefixes = zip(counts, staged, strict=True)
-        curve = evaluate_prefixes(evaluation, prefixes, prefix_scores)
-        # При равной метрике оставляем меньшее число деревьев.
-        trees = max(curve, key=lambda point: point["ndcg_at_10"])["trees"]
-
-    if use_lightgbm:
-        scores = model.predict(
-            validation_data, num_iteration=trees, num_threads=num_threads
+    if isinstance(model, CatBoostRanker) and by_search is None:
+        staged = model.staged_predict(
+            data, eval_period=setup["evaluation_period"], thread_count=params["thread_count"]
         )
+        prefixes = zip(counts, staged, strict=True)
     else:
-        if trees < fitted_trees:
-            model.shrink(trees)
-        scores = model.predict(
-            validation_data, thread_count=params["thread_count"]
+        prefixes = (
+            (count, predict_prefix(model, data, count, params)) for count in counts
         )
-    score = ndcg_at_10(evaluation.assign(score=scores))
+    curve = evaluate_prefixes(evaluation, prefixes, by_search)
+    best = max(curve, key=lambda point: point["ndcg_at_10"])
+    return best["trees"], curve, by_search
 
-    if not np.isfinite(scores).all() or not np.isfinite(score):
-        raise ValueError("Некорректная метрика или прогноз модели")
-    if not np.isfinite(baseline_score):
-        raise ValueError(f"Некорректная метрика {config['baseline_id']}")
 
-    positive = ordered["target"].gt(0)
-    evaluated_searches = ordered.loc[positive, "search_id"].nunique()
-    metrics = {
-        "validation_day": validation_day,
-        "training_days": train_days,
-        "train_rows_before_filter": train_rows_before_filter,
-        "train_rows": len(train),
-        "train_searches": int(train["search_id"].nunique()),
-        "validation_rows": len(ordered),
-        "validation_searches": int(ordered["search_id"].nunique()),
-        "evaluated_searches": int(evaluated_searches),
-        "trees": trees,
-        "fitted_iterations": fitted_trees,
-        "ndcg_at_10": score,
-        "baseline_ndcg_at_10": baseline_score,
-        "delta_ndcg": score - baseline_score,
-        "training_seconds": training_seconds,
-        "selection_curve": curve,
-    }
-    if include_tfidf:
-        metrics["tfidf"] = tfidf_info
-    if include_idf:
-        metrics["idf_coverage"] = idf_info
-
+def save_split(
+    output: Path, model: CatBoostRanker | lgb.Booster, params: dict,
+    metrics: dict, predictions: pd.DataFrame, prefix_scores: dict[int, pd.Series] | None,
+) -> None:
+    """Опубликовать модель, параметры и прогнозы единым каталогом."""
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with TemporaryDirectory(dir=output.parent) as temp:
         staging = Path(temp) / "result"
         staging.mkdir()
-        if use_lightgbm:
+        if isinstance(model, lgb.Booster):
             model_path = staging / "model.txt"
-            model.save_model(model_path, num_iteration=trees)
+            model.save_model(model_path, num_iteration=metrics["trees"])
             loaded_params = lgb.Booster(model_file=model_path).params
             resolved_params = loaded_params | params
         else:
@@ -448,7 +353,6 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             prefix_frame = pd.DataFrame(prefix_scores).rename(columns={0: "baseline"})
             prefix_frame.columns = prefix_frame.columns.map(str)
             prefix_frame.to_parquet(staging / "prefix-ndcg-by-search.parquet")
-        predictions = ordered[keys].assign(score=scores)
         predictions.to_parquet(staging / "predictions.parquet", index=False)
         for name, value in (("metrics", metrics), ("config", resolved_params)):
             (staging / f"{name}.json").write_text(
@@ -463,6 +367,74 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
                 if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
                     raise
                 sleep(0.25 * (attempt + 1))
+
+
+def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
+    config = json.loads(config_path.read_bytes())
+    if config["model"] not in {"CatBoostRanker", "LightGBM LambdaRank"}:
+        raise ValueError(f"Неизвестный ранжировщик: {config['model']}")
+    split = split_for_day(config, validation_day)
+    root = config_path.parent / "pilot" if pilot else config_path.parent
+    output = root / f"day-{validation_day}"
+    if output.exists():
+        raise FileExistsError(output)
+
+    params = model_parameters(config, pilot)
+    setup = config["pilot"] if pilot else config
+    is_selection_day = validation_day == config["selection_day"]
+    if not is_selection_day:
+        selected = root / f"day-{config['selection_day']}" / "metrics.json"
+        params["iterations"] = json.loads(selected.read_bytes())["trees"]
+
+    train, validation, metrics = prepare_rank_split(config, split, pilot)
+    if config["model"] == "LightGBM LambdaRank":
+        train_data, ordered, validation_data = make_lambdarank_data(train, validation)
+    else:
+        names = config.get("features")
+        train_data = make_rank_pool(train, names)[1]
+        ordered, validation_data = make_rank_pool(validation, names)
+
+    keys = list(KEY_COLUMNS)
+    evaluation = ordered[[*keys, "target"]]
+    baseline = baseline_by_search(config, ordered, validation_day, pilot)
+    baseline_score = float(baseline.mean())
+    metrics.update({
+        "validation_day": validation_day,
+        "training_days": split["train_days"],
+        "train_rows": len(train),
+        "train_searches": int(train["search_id"].nunique()),
+        "validation_rows": len(ordered),
+        "validation_searches": int(ordered["search_id"].nunique()),
+        "evaluated_searches": len(baseline),
+    })
+    print(f"Train: {len(train):,} rows. Validation: {len(ordered):,} rows.", flush=True)
+    del train, validation, ordered
+
+    started = perf_counter()
+    model, fitted_trees = fit_ranker(train_data, params)
+    metrics["training_seconds"] = perf_counter() - started
+    del train_data
+    trees, curve, prefix_scores = fitted_trees, [], None
+    if is_selection_day:
+        trees, curve, prefix_scores = select_trees(
+            model, validation_data, evaluation, baseline, params, setup, fitted_trees
+        )
+    if isinstance(model, CatBoostRanker) and trees < fitted_trees:
+        model.shrink(trees)
+    scores = predict_prefix(model, validation_data, trees, params)
+    score = ndcg_at_10(evaluation.assign(score=scores))
+    if not np.isfinite(scores).all() or not np.isfinite(score):
+        raise ValueError("Некорректная метрика или прогноз модели")
+    metrics.update({
+        "trees": trees,
+        "fitted_iterations": fitted_trees,
+        "ndcg_at_10": score,
+        "baseline_ndcg_at_10": baseline_score,
+        "delta_ndcg": score - baseline_score,
+        "selection_curve": curve,
+    })
+    predictions = evaluation[keys].assign(score=scores)
+    save_split(output, model, params, metrics, predictions, prefix_scores)
     print(json.dumps(metrics), flush=True)
 
 

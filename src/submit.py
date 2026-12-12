@@ -28,7 +28,7 @@ def make_pctr_submission(
     predictions = candidates.rename(columns={"pctr": "score"})
     submission = align_predictions(template_keys, predictions)
     submission.to_csv(output_path, index=False, mode="x")
-    
+
     return len(submission)
 
 

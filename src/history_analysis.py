@@ -9,6 +9,7 @@ import pandas as pd
 from catboost import CatBoostRanker, Pool
 
 from pack_submission import align_predictions
+from src.evaluation import paired_intervals
 from src.features import BASE_FEATURES, KEY_COLUMNS
 from src.history_features import HISTORY_COLUMNS
 from src.metric import ndcg_by_search
@@ -30,24 +31,6 @@ def saved_scores(
         aligned = align_predictions(keys, predictions)
         scores[experiment] = aligned["score"]
     return scores
-
-
-def paired_intervals(
-    by_search: pd.DataFrame, comparisons: list[tuple[str, str]]
-) -> pd.DataFrame:
-    """Получить парные 95%-е интервалы по 1 000 выборкам выдач."""
-    rng = np.random.default_rng(42)
-    count = len(by_search)
-    sample = rng.integers(count, size=(1000, count))
-    intervals = []
-    for model, baseline in comparisons:
-        delta = (by_search[model] - by_search[baseline]).to_numpy()
-        lower, upper = np.quantile(delta[sample].mean(axis=1), [.025, .975])
-        intervals.append({
-            "model": model, "baseline": baseline, "delta": delta.mean(),
-            "lower_95": lower, "upper_95": upper,
-        })
-    return pd.DataFrame(intervals)
 
 
 def compare_day(
