@@ -15,7 +15,10 @@ from src.metric import ndcg_by_search
 from src.text_features import normalize_text
 
 
-TEXT_EXPERIMENTS = {"E008": "tfidf_gain", "E016": "idf_gain"}
+TEXT_EXPERIMENTS = {
+    "E008": "tfidf_gain", "E016": "idf_gain", "E019": "local_idf_gain",
+    "E020": "title_coverage_gain", "E021": "bigram_gain",
+}
 
 
 def normalized_queries(queries: pd.Series) -> pd.Series:

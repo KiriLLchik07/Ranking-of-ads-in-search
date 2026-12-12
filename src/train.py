@@ -5,7 +5,7 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 
 import lightgbm as lgb
 import numpy as np
@@ -21,7 +21,11 @@ from src.history_features import (
 )
 from src.idf_features import IDF_COVERAGE, load_or_build_idf_coverage
 from src.metric import ndcg_at_10, ndcg_by_search
-from src.text_features import TEXT_COLUMNS, TEXT_FEATURES, build_text_features
+from src.repeat_features import REPEAT_FEATURES, build_past_pctr
+from src.text_features import (
+    EXTRA_TEXT_FEATURES, LOCAL_IDF_COVERAGE, TEXT_COLUMNS, TEXT_FEATURES,
+    build_text_features,
+)
 from src.tfidf_features import TFIDF_FEATURE, load_or_build_tfidf
 
 
@@ -30,7 +34,7 @@ MISSING_CATEGORY = "__missing__"
 
 
 def load_day(
-    cache: Path, day: int, columns: list[str], seen: set[str]
+    cache: Path, day: int, columns: list[str], seen: set[str], *, keep_day: bool = False
 ) -> pd.DataFrame:
     """Загрузить один день и проверить целостность выдач."""
     rows = pd.read_parquet(
@@ -44,7 +48,7 @@ def load_day(
     seen.update(searches)
     if "target" in rows and not rows["target"].isin([0, 1, 3]).all():
         raise ValueError("Ожидаются исходные метки 0, 1 и 3")
-    return rows.drop(columns="day")
+    return rows if keep_day else rows.drop(columns="day")
 
 
 def load_split(
@@ -54,6 +58,7 @@ def load_split(
     *,
     include_history: bool = False,
     include_text: bool = False,
+    keep_day: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Загрузить разбиение с пропуском дня и целыми выдачами."""
 
@@ -69,7 +74,7 @@ def load_split(
         columns.extend(TEXT_COLUMNS)
 
     for day in [*train_days, validation_day]:
-        frames.append(load_day(cache, day, columns, seen))
+        frames.append(load_day(cache, day, columns, seen, keep_day=keep_day))
 
     return pd.concat(frames[:-1], ignore_index=True), frames[-1]
 
@@ -93,6 +98,8 @@ def make_rank_features(
     include_history: bool = False,
     include_text: bool = False,
     include_tfidf: bool = False,
+    include_local_idf: bool = False,
+    extra_text_features: tuple[str, ...] = (),
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Подготовить общие признаки в порядке непрерывных групп."""
 
@@ -102,8 +109,11 @@ def make_rank_features(
     if include_history:
         history = build_history_features(ordered)
         features = pd.concat([features, history], axis=1)
-    if include_text:
-        text = build_text_features(ordered)
+    if include_text or include_local_idf or extra_text_features:
+        text = build_text_features(
+            ordered, include_local_idf=include_local_idf,
+            extra_features=extra_text_features,
+        )
         features = pd.concat([features, text], axis=1)
     if include_tfidf:
         features[TFIDF_FEATURE] = ordered[TFIDF_FEATURE]
@@ -128,10 +138,17 @@ def make_rank_pool(
     ordered, features = make_rank_features(
         rows, include_history=include_history, include_text=include_text,
         include_tfidf=TFIDF_FEATURE in (feature_names or ()),
+        include_local_idf=LOCAL_IDF_COVERAGE in (feature_names or ()),
+        extra_text_features=tuple(
+            name for name in EXTRA_TEXT_FEATURES if name in (feature_names or ())
+        ),
     )
     if feature_names is not None:
         if IDF_COVERAGE in feature_names:
             features[IDF_COVERAGE] = ordered[IDF_COVERAGE]
+        for column in REPEAT_FEATURES:
+            if column in feature_names:
+                features[column] = ordered[column]
         features = features[feature_names]
 
     return ordered, catboost_pool(ordered, features)
@@ -222,10 +239,16 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
     )
     include_tfidf = not use_lightgbm and TFIDF_FEATURE in (feature_names or ())
     include_idf = not use_lightgbm and IDF_COVERAGE in (feature_names or ())
+    include_repeat = not use_lightgbm and not set(REPEAT_FEATURES).isdisjoint(feature_names or ())
     train, validation = load_split(
         train_cache, train_days, validation_day,
         include_history=include_history,
-        include_text=include_text or include_tfidf or include_idf,
+        keep_day=include_repeat,
+        include_text=(
+            include_text or include_tfidf or include_idf
+            or LOCAL_IDF_COVERAGE in (feature_names or ())
+            or not set(EXTRA_TEXT_FEATURES).isdisjoint(feature_names or ())
+        ),
     )
 
     # В выдаче с одинаковыми метками перестановка не меняет качество порядка.
@@ -257,6 +280,13 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
         )
         del idf_titles
         print(f"IDF: {idf_info}", flush=True)
+
+    if include_repeat:
+        train_repeat = build_past_pctr(train, train_cache)
+        if not train_repeat[REPEAT_FEATURES[0]].gt(0).any():
+            raise ValueError("В обучающих строках нет показов с доступным прошлым контекстом")
+        train = train.join(train_repeat[list(REPEAT_FEATURES)])
+        validation = validation.join(build_past_pctr(validation, train_cache)[list(REPEAT_FEATURES)])
 
     if validation_day != config["selection_day"]:
         selected = root / f"day-{config['selection_day']}" / "metrics.json"
@@ -424,7 +454,15 @@ def run_split(config_path: Path, validation_day: int, pilot: bool) -> None:
             (staging / f"{name}.json").write_text(
                 json.dumps(value, indent=2) + "\n", encoding="utf-8"
             )
-        staging.rename(output)
+        # Windows может кратко блокировать каталог сразу после записи модели.
+        for attempt in range(5):
+            try:
+                staging.rename(output)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                sleep(0.25 * (attempt + 1))
     print(json.dumps(metrics), flush=True)
 
 
