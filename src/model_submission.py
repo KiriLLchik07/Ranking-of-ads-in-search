@@ -1,7 +1,9 @@
-"""Переобучение лексического CatBoost и сборка CSV для Stepik."""
+"""Обучение E007, прогнозы и упаковка ответа для Stepik."""
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -28,6 +30,7 @@ from src.train import (
 TRAIN_DAYS = (0, 1, 2, 3, 4)
 TEST_DAYS = (8, 9, 10, 11, 12)
 INPUT_COLUMNS = [*KEY_COLUMNS, *BASE_FEATURES, *HISTORY_COLUMNS, *TEXT_COLUMNS]
+SUBMISSIONS = Path("artifacts/submissions")
 
 # До добавления хеша в fit/metrics.json сохранились два полных прогона и пилот.
 # Копия принятой модели для повторного инференса содержит только model.cbm.
@@ -74,13 +77,14 @@ def load_fitted_model(fit: Path, config: dict, pilot: bool) -> CatBoostRanker:
 
 
 def refit_model(
-    config: dict, output: Path, pilot: bool, seen: set[str]
+    config: dict, output: Path, pilot: bool, seen: set[str], *,
+    saved_fit: Path | None = None,
 ) -> CatBoostRanker:
     """Обучить модель с зафиксированным числом деревьев."""
     cache = Path(config["prepared_train"])
     fit = output / "fit"
-    if fit.exists():
-        model = load_fitted_model(fit, config, pilot)
+    if saved_fit is not None or fit.exists():
+        model = load_fitted_model(saved_fit if saved_fit is not None else fit, config, pilot)
         for day in TRAIN_DAYS:
             load_day(cache, day, ["search_id"], seen)
         return model
@@ -165,7 +169,8 @@ def predict_test(
 
 
 def build_submission(
-    config_path: Path, template: Path, output: Path, pilot: bool
+    config_path: Path, template: Path, output: Path, pilot: bool, *,
+    saved_fit: Path | None = None,
 ) -> None:
     raw_config = config_path.read_bytes()
     config = json.loads(raw_config)
@@ -184,7 +189,7 @@ def build_submission(
         with snapshot.open("xb") as file:
             file.write(raw_config)
     seen: set[str] = set()
-    model = refit_model(config, output, pilot, seen)
+    model = refit_model(config, output, pilot, seen, saved_fit=saved_fit)
     predictions = predict_test(model, config, pilot, seen)
     keys = pd.read_csv(
         template, usecols=CANDIDATE_KEY,
@@ -202,12 +207,33 @@ def build_submission(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", type=Path)
-    parser.add_argument("--template", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "config", type=Path, nargs="?", default=Path("configs/catboost_history_lexical.json")
+    )
+    parser.add_argument("--template", type=Path, default=Path("data/sample_submission.csv"))
+    parser.add_argument("--output", type=Path, help="Каталог нового прогона")
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--replay", action="store_true", help="Загрузить принятую модель E007")
+    parser.add_argument("--pack", action="store_true", help="Запустить штатный упаковщик TXT")
     args = parser.parse_args()
-    build_submission(args.config, args.template, args.output, args.pilot)
+    if args.pilot and (args.replay or args.pack):
+        parser.error("--pilot нельзя сочетать с --replay или --pack")
+    saved_fit = SUBMISSIONS / "E007/fit" if args.replay else None
+    if saved_fit is not None and not (saved_fit / "model.cbm").is_file():
+        parser.error(f"Нужна сохранённая модель E007 в {saved_fit / 'model.cbm'}")
+    run_name = "E007-replay" if args.replay else "E007-repro"
+    output = args.output or SUBMISSIONS / run_name
+    packed = output / "submission-top10.txt"
+    if args.pack and packed.exists():
+        parser.error(f"Файл уже существует: {packed}. Укажите новый --output.")
+    build_submission(args.config, args.template, output, args.pilot, saved_fit=saved_fit)
+    if args.pack:
+        packer = Path(__file__).resolve().parents[1] / "pack_submission.py"
+        subprocess.run(
+            [sys.executable, str(packer), str(output / "submission.csv"),
+             "--candidates", "data/test.csv", "--output", str(packed)],
+            check=True,
+        )
 
 
 if __name__ == "__main__":
