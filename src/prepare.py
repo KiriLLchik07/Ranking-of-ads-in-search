@@ -1,6 +1,7 @@
 """Разложить исходный CSV по дням в формате Parquet."""
 
 import argparse
+import hashlib
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +36,19 @@ CSV_DTYPES = {
 }
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_train_source(config: dict) -> None:
+    """Сверить источник новых Parquet. В исходном кэше E007 хеш не записан."""
+    expected = config.get("train_csv_sha256")
+    checksum = Path(config["prepared_train"]) / "source.sha256"
+    if expected and checksum.exists() and checksum.read_text("ascii").strip() != expected:
+        raise ValueError("SHA-256 источника train не совпадает с конфигурацией")
+
+
 def prepare_days(
     source: Path, output_dir: Path, chunk_size: int = 100_000
 ) -> None:
@@ -48,6 +62,7 @@ def prepare_days(
     with TemporaryDirectory(dir=output_dir.parent) as temp:
         staging = Path(temp) / "prepared"
         staging.mkdir()
+        (staging / "source.sha256").write_text(file_sha256(source), encoding="ascii")
         with ExitStack() as stack:
             chunks = stack.enter_context(pd.read_csv(
                 source,

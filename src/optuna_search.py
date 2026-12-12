@@ -10,7 +10,7 @@ import optuna
 import pandas as pd
 
 from pack_submission import CANDIDATE_KEY, align_predictions
-from src.history_analysis import paired_intervals
+from src.evaluation import paired_intervals
 from src.metric import ndcg_by_search
 from src.train import run_split
 
@@ -56,7 +56,11 @@ def compare_winner(config: dict, winner: Path, day: int) -> dict:
         rtol=0, atol=1e-12,
     ):
         raise ValueError(f"Метрики не воспроизвелись на дне {day}")
-    interval = paired_intervals(frame, [("candidate", "baseline")]).iloc[0]
+    interval = paired_intervals(
+        frame, [("candidate", "baseline")],
+        seed=config["model_parameters"]["random_seed"],
+        bootstrap_samples=config["bootstrap_samples"],
+    ).iloc[0]
     return metrics | {"lower_95": float(interval.lower_95), "upper_95": float(interval.upper_95)}
 
 

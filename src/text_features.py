@@ -73,6 +73,13 @@ def normalize_text(value: str) -> tuple[str, bool]:
     return " ".join(_TOKEN.findall(text)), bool(hidden)
 
 
+def normalized_queries(queries: pd.Series) -> pd.Series:
+    """Нормализовать каждую уникальную строку один раз, сохранив индекс."""
+    raw = queries.fillna("")
+    normalized = {value: normalize_text(value)[0] for value in raw.unique()}
+    return raw.map(normalized)
+
+
 def _describe_text(text: str) -> tuple[int, set[str], set[str], set[str]]:
     tokens = text.split()
     words = set(tokens)

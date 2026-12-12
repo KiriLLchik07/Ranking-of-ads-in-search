@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 
 from pack_submission import align_predictions
+from src.evaluation import paired_intervals
 from src.features import KEY_COLUMNS
-from src.history_analysis import paired_intervals
 from src.metric import ndcg_by_search
 
 

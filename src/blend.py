@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from pack_submission import CANDIDATE_KEY, align_predictions
-from src.history_analysis import paired_intervals
+from src.evaluation import paired_intervals
 from src.metric import ndcg_by_search
 
 
@@ -29,6 +29,14 @@ def evaluate(config_path: Path) -> None:
     if output.exists():
         raise FileExistsError(output)
     first, second = config["models"]
+    if (
+        config["rank_method"] != "average"
+        or not config["ascending"]
+        or not config["percentile"]
+        or config["first_weight"] + config["second_weight"] != 1
+        or not 0 <= config["second_weight"] <= 1
+    ):
+        raise ValueError("Ожидается смесь процентилей со средним рангом и суммой весов 1")
     estimates = []
     predictions = {}
     with TemporaryDirectory(dir=config_path.parent) as temp:
@@ -54,7 +62,10 @@ def evaluate(config_path: Path) -> None:
                 }
             )
             comparisons = [("blend", first), ("blend", second)]
-            intervals = paired_intervals(by_search, comparisons)
+            intervals = paired_intervals(
+                by_search, comparisons, seed=config["seed"],
+                bootstrap_samples=config["bootstrap_samples"],
+            )
             metrics = {
                 "day": day,
                 "evaluated_searches": len(by_search),

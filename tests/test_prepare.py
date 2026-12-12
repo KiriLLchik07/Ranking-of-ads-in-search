@@ -1,8 +1,10 @@
+import hashlib
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
-from src.prepare import prepare_days
+from src.prepare import check_train_source, prepare_days
 
 
 def test_prepare_groups_chunks_and_preserves_input(tmp_path: Path) -> None:
@@ -17,6 +19,11 @@ def test_prepare_groups_chunks_and_preserves_input(tmp_path: Path) -> None:
     output = tmp_path / "prepared"
 
     prepare_days(source, output, chunk_size=1)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert (output / "source.sha256").read_text("ascii") == digest
+    check_train_source({"prepared_train": output, "train_csv_sha256": digest})
+    with pytest.raises(ValueError, match="SHA-256"):
+        check_train_source({"prepared_train": output, "train_csv_sha256": "wrong"})
 
     day_2 = pd.read_parquet(output / "day-2.parquet")
     day_3 = pd.read_parquet(output / "day-3.parquet")

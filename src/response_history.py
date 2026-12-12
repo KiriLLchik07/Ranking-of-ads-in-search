@@ -10,9 +10,9 @@ import pandas as pd
 
 from pack_submission import CANDIDATE_KEY, align_predictions
 from src.blend import blend_scores
-from src.history_analysis import paired_intervals
+from src.evaluation import paired_intervals
 from src.metric import ndcg_by_search
-from src.text_analysis import normalized_queries
+from src.text_features import normalized_queries
 
 
 def create_keys(rows: pd.DataFrame, mode: str) -> pd.DataFrame:
@@ -48,7 +48,9 @@ def rerank(scores: pd.Series, search_ids: pd.Series, response: pd.Series, weight
     return combined.where(active, scores)
 
 
-def summarize_by_search(per_search: pd.DataFrame) -> dict:
+def summarize_by_search(
+    per_search: pd.DataFrame, *, seed: int = 42, bootstrap_samples: int = 1000,
+) -> dict:
     summary = {}
     for label, subset in (
         ("all", per_search), ("known", per_search.loc[per_search["known"]]),
@@ -56,7 +58,10 @@ def summarize_by_search(per_search: pd.DataFrame) -> dict:
     ):
         if subset.empty:
             continue
-        interval = paired_intervals(subset, [("candidate", "baseline")]).iloc[0]
+        interval = paired_intervals(
+            subset, [("candidate", "baseline")],
+            seed=seed, bootstrap_samples=bootstrap_samples,
+        ).iloc[0]
         summary[label] = {
             "searches": len(subset), "baseline": float(subset["baseline"].mean()),
             "candidate": float(subset["candidate"].mean()), "delta": float(interval.delta),
@@ -103,7 +108,10 @@ def compare_split(config: dict, split: dict, baseline_root: Path, folder: Path) 
     metrics = {
         "validation_day": day, "source_days": source_days, "source_rows": len(source),
         "candidate_rows": len(rows), "known_rows": int(matches.sum()),
-        "known_row_fraction": float(matches.mean()), "segments": summarize_by_search(per_search),
+        "known_row_fraction": float(matches.mean()),
+        "segments": summarize_by_search(
+            per_search, seed=config["seed"], bootstrap_samples=config["bootstrap_samples"]
+        ),
     }
     folder.mkdir()
     keys.assign(score=score, **stats).to_parquet(folder / "predictions.parquet", index=False)

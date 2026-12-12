@@ -1,4 +1,4 @@
-from math import log2
+from math import isnan, log2
 
 import pandas as pd
 import pytest
@@ -7,6 +7,15 @@ from src.metric import ndcg_at_10, ndcg_by_search
 
 
 COLUMNS = ["search_id", "item_id", "score", "target"]
+
+
+@pytest.mark.parametrize("size", [0, 1])
+def test_no_evaluated_searches_with_nullable_target(size: int) -> None:
+    rows = pd.DataFrame([("a", "1", 0.1, 0)] * size, columns=COLUMNS)
+    rows["target"] = rows["target"].astype("UInt8")
+
+    assert ndcg_by_search(rows).empty
+    assert isnan(ndcg_at_10(rows))
 
 
 def test_linear_gain_with_reversed_order() -> None:
