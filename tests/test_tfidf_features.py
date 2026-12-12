@@ -6,7 +6,9 @@ import pandas as pd
 from src.tfidf_features import (
     TFIDF_FEATURE,
     fit_and_score_tfidf,
+    fit_tfidf_vocabulary,
     load_or_build_tfidf,
+    score_tfidf,
 )
 
 
@@ -60,3 +62,26 @@ def test_tfidf_cache_separates_train_and_validation(tmp_path: Path) -> None:
     pd.testing.assert_frame_equal(first, again)
     assert first[TFIDF_FEATURE].tolist() == [0, 0]
     np.testing.assert_allclose(second[TFIDF_FEATURE], [1], atol=1e-6)
+
+
+def test_daily_batches_match_joint_tfidf_for_the_same_vocabulary() -> None:
+    train_days = [
+        pd.DataFrame({"query": ["фильтр", "машина"], "title": ["фильтр", "машина"]}),
+        pd.DataFrame({"query": ["машина", None], "title": ["МАШИНА", "каталог"]}),
+    ]
+    test = pd.DataFrame({"query": ["фильтр", "принтер"], "title": ["фильтр новый", "принтер"]})
+    train = pd.concat(train_days, ignore_index=True)
+    expected, expected_scores, _ = fit_and_score_tfidf(
+        train, test, PARAMETERS, batch_size=2, max_fit_titles=2,
+    )
+    actual, info = fit_tfidf_vocabulary(
+        (rows["title"] for rows in train_days), PARAMETERS, max_fit_titles=2,
+    )
+    actual_scores = np.concatenate([
+        score_tfidf(rows, actual, 2)[0] for rows in [*train_days, test]
+    ])
+    assert info["available_train_titles"] == 3 and info["fit_titles"] == 2
+    assert actual.vocabulary_ == expected.vocabulary_
+    assert "при" not in actual.vocabulary_
+    np.testing.assert_array_equal(actual.idf_, expected.idf_)
+    np.testing.assert_allclose(actual_scores, expected_scores, rtol=0, atol=1e-7)

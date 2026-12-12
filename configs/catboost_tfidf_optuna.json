@@ -1,0 +1,155 @@
+{
+  "experiment_id": "E026",
+  "model": "CatBoostRanker",
+  "hypothesis": "Символьный TF-IDF из E008 улучшает E018 при сохранении параметров победителя Optuna.",
+  "baseline_id": "E018",
+  "baseline_artifacts": "artifacts/experiments/E018/trials/trial-021",
+  "prepared_train": "artifacts/cache/csv-days-v1/train",
+  "train_csv_sha256": "e3ab95397608c42989a577a8b0016dc300b49f9e192aec96e2468edf3d6f36b0",
+  "git_commit": "ffec745b1851925a9012d252f6be80eb2bcf5da745f27f0eef40c3ad3d547ac3",
+  "local_changes": [
+    "src/model_submission.py",
+    "src/tfidf_features.py"
+  ],
+  "feature_version": "personal-history-stable-lexical-tfidf-v1",
+  "features": [
+    "pctr",
+    "price",
+    "item_age_days",
+    "category",
+    "location_id",
+    "search_size",
+    "pctr_rank",
+    "pctr_percentile",
+    "pctr_gap_to_best",
+    "price_percentile",
+    "item_age_days_percentile",
+    "pctr_is_missing",
+    "price_is_missing",
+    "item_age_days_is_missing",
+    "category_is_missing",
+    "location_id_is_missing",
+    "price_is_zero",
+    "user_known",
+    "user_history_present",
+    "user_views_7d",
+    "user_item_views_7d",
+    "user_logcat_views_7d",
+    "user_logcat_view_share_7d",
+    "user_logcat_median_view_price_7d",
+    "price_vs_user_logcat_median_7d",
+    "user_item_viewed_7d",
+    "user_views_7d_log1p",
+    "user_item_views_7d_log1p",
+    "user_logcat_views_7d_log1p",
+    "user_price_above_median",
+    "user_price_below_median",
+    "user_price_deviation_rank",
+    "query_is_empty",
+    "title_is_empty",
+    "query_has_hidden",
+    "title_has_hidden",
+    "query_token_count",
+    "title_token_count",
+    "query_word_coverage",
+    "query_in_title",
+    "query_number_matches",
+    "query_model_matches",
+    "text_match_rank",
+    "char_tfidf_cosine"
+  ],
+  "feature_transforms": {
+    "numeric_dtype_in_pool": "float32",
+    "categorical_columns": [
+      "category",
+      "location_id"
+    ],
+    "categorical_dtype": "string",
+    "missing_category": "__missing__",
+    "numeric_missing": "NaN",
+    "group_features": "src.features.build_features",
+    "target": "исходные веса 0, 1, 3",
+    "history": "Готовая семидневная история, исходные пропуски, log1p счётчиков, флаг прошлого просмотра, направленные логарифмические отклонения цены и плотный ранг модуля отклонения в выдаче.",
+    "text": "Нормализация Unicode и лексические признаки из src.text_features, ранг по покрытию внутри выдачи.",
+    "tfidf": "Готовая нормализация, до 60000 уникальных непустых заголовков train после фильтра выдач, нулевая близость для непустых текстов вне словаря и пропуск для пустых текстов."
+  },
+  "train_group_filter": "min(target) != max(target)",
+  "splits": [
+    {
+      "train_days": [
+        0,
+        1
+      ],
+      "gap_day": 2,
+      "validation_day": 3
+    },
+    {
+      "train_days": [
+        0
+      ],
+      "gap_day": 1,
+      "validation_day": 2
+    }
+  ],
+  "model_parameters": {
+    "task_type": "CPU",
+    "loss_function": "YetiRank:mode=NDCG;top=10;dcg_type=Base;dcg_denominator=LogPosition",
+    "depth": 6,
+    "learning_rate": 0.07983015751307268,
+    "random_seed": 42,
+    "iterations": 400,
+    "thread_count": 8,
+    "verbose": 25,
+    "allow_writing_files": false
+  },
+  "selection_day": 3,
+  "evaluation_period": 400,
+  "selection_metric": "src.metric.ndcg_at_10",
+  "pilot": {
+    "train_searches": 1024,
+    "validation_searches": 768,
+    "iterations": 40,
+    "evaluation_period": 40,
+    "sampling": "без возвращения по отсортированным search_id, seed модели"
+  },
+  "catboost_version": "1.2.10",
+  "tfidf": {
+    "cache_root": "artifacts/cache/char-tfidf-v1",
+    "batch_size": 8192,
+    "vectorizer": {
+      "analyzer": "char",
+      "ngram_range": [
+        3,
+        5
+      ],
+      "max_features": 30000,
+      "min_df": 2,
+      "lowercase": false,
+      "norm": "l2",
+      "use_idf": true,
+      "smooth_idf": true,
+      "sublinear_tf": false
+    },
+    "max_fit_titles": 60000,
+    "random_seed": 42,
+    "fit_budget_reason": "При пилоте и идущем E007 было доступно 2,18 ГиБ физической памяти."
+  },
+  "submission_train_days": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "submission_test_days": [
+    8,
+    9,
+    10,
+    11,
+    12
+  ],
+  "source_configs": {
+    "artifacts/experiments/E008/config.json": "bcf7fe1c9627c342dafef045e142a45c62e550bf47b670ee62fc24d47b0cb7cc",
+    "artifacts/experiments/E018/trials/trial-021/config.json": "ca41ad2497576a83e8a398056a07a39a06db5deb4edca019bfb47ec050c48f77"
+  }
+}

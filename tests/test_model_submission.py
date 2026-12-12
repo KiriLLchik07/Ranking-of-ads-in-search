@@ -67,6 +67,7 @@ def test_submission_uses_verified_model_and_preserves_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = json.loads(CONFIG.read_bytes())
+    config["model_parameters"]["learning_rate"] = 0.07983015751307268
     train, test = tmp_path / "train", tmp_path / "test"
     train.mkdir()
     test.mkdir()
@@ -95,7 +96,7 @@ def test_submission_uses_verified_model_and_preserves_template(
     metrics = fit / "metrics.json"
     metrics.write_text(json.dumps(stats), encoding="utf-8")
     model = Mock(feature_names_=config["features"], tree_count_=200)
-    model.get_params.return_value = config["model_parameters"]
+    model.get_params.return_value = config["model_parameters"] | {"learning_rate": 0.07983015751}
     model.predict.side_effect = [
         np.array([0.9, 0.1]) if day == 8 else np.array([0.3, 0.3])
         for day in model_submission.TEST_DAYS
@@ -113,6 +114,9 @@ def test_submission_uses_verified_model_and_preserves_template(
 
     with pytest.raises(ValueError, match="режим"):
         model_submission.load_fitted_model(fit, config, pilot=True)
+    model.get_params.return_value = config["model_parameters"] | {"learning_rate": 0.08}
+    with pytest.raises(ValueError, match="конфигурации"):
+        model_submission.load_fitted_model(fit, config, pilot=False)
     model.get_params.return_value = config["model_parameters"] | {"random_seed": 1}
     with pytest.raises(ValueError, match="конфигурации"):
         model_submission.load_fitted_model(fit, config, pilot=False)

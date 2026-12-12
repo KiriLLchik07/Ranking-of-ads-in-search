@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -19,31 +20,20 @@ from src.text_features import TEXT_COLUMNS, normalize_text
 TFIDF_FEATURE = "char_tfidf_cosine"
 
 
-def fit_and_score_tfidf(
-    train: pd.DataFrame,
-    validation: pd.DataFrame,
+def fit_tfidf_vocabulary(
+    title_batches: Iterable[pd.Series],
     vectorizer_params: dict,
-    batch_size: int,
     max_fit_titles: int | None = None,
     random_seed: int = 42,
-) -> tuple[TfidfVectorizer, np.ndarray, dict]:
-    """Обучить на уникальных заголовках train и оценить наблюдаемые пары."""
-    raw = pd.concat(
-        [part[name] for name in TEXT_COLUMNS for part in (train, validation)],
-        ignore_index=True,
-    )
-    raw_ids, raw_texts = pd.factorize(raw.fillna(""))
-    normalized = [normalize_text(text)[0] for text in raw_texts]
-    text_ids, unique_texts = pd.factorize(pd.Index(normalized))
-    texts = unique_texts.tolist()
-    query_ids, title_ids = np.split(text_ids[raw_ids], 2)
-
-    # Данные валидации участвуют только в кодировании пар и прогнозе.
-    nonempty = np.array([bool(text) for text in texts])
-    fit_ids = np.unique(title_ids[:len(train)])
-    fit_ids = fit_ids[nonempty[fit_ids]]
-    available = len(fit_ids)
-    fit_titles = sorted(texts[i] for i in fit_ids)
+) -> tuple[TfidfVectorizer, dict]:
+    """Обучить словарь на уникальных заголовках из обучающих порций."""
+    titles: set[str] = set()
+    for batch in title_batches:
+        titles.update(normalize_text(text)[0] for text in batch.dropna().unique())
+    titles.discard("")
+    available = len(titles)
+    fit_titles = sorted(titles)
+    del titles
     if max_fit_titles is not None and available > max_fit_titles:
         rng = np.random.default_rng(random_seed)
         chosen = np.sort(rng.choice(available, max_fit_titles, replace=False))
@@ -52,7 +42,23 @@ def fit_and_score_tfidf(
     options["ngram_range"] = tuple(options["ngram_range"])
     vectorizer = TfidfVectorizer(dtype=np.float32, **options)
     vectorizer.fit(fit_titles)
+    return vectorizer, {
+        "fit_titles": len(fit_titles), "available_train_titles": available,
+        "vocabulary_size": len(vectorizer.vocabulary_),
+    }
 
+
+def score_tfidf(
+    rows: pd.DataFrame, vectorizer: TfidfVectorizer, batch_size: int,
+) -> tuple[np.ndarray, dict]:
+    """Применить обученный словарь к парам запроса и заголовка."""
+    raw = pd.concat([rows[name] for name in TEXT_COLUMNS], ignore_index=True)
+    raw_ids, raw_texts = pd.factorize(raw.fillna(""))
+    normalized = [normalize_text(text)[0] for text in raw_texts]
+    text_ids, unique_texts = pd.factorize(pd.Index(normalized))
+    texts = unique_texts.tolist()
+    query_ids, title_ids = np.split(text_ids[raw_ids], 2)
+    nonempty = np.array([bool(text) for text in texts])
     queries = np.unique(query_ids)
     query_vectors = vectorizer.transform([texts[i] for i in queries])
     query_rows = np.empty(len(texts), dtype=np.intp)
@@ -74,12 +80,26 @@ def fit_and_score_tfidf(
         values = np.asarray(dots).ravel().clip(0, 1)
         values[~(nonempty[query] & nonempty[title])] = np.nan
         similarity[start:stop] = values
-    info = {
-        "fit_titles": len(fit_titles), "available_train_titles": available,
-        "vocabulary_size": len(vectorizer.vocabulary_),
+    return similarity[inverse], {
         "unique_texts": len(texts), "unique_pairs": len(pairs),
     }
-    return vectorizer, similarity[inverse], info
+
+
+def fit_and_score_tfidf(
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    vectorizer_params: dict,
+    batch_size: int,
+    max_fit_titles: int | None = None,
+    random_seed: int = 42,
+) -> tuple[TfidfVectorizer, np.ndarray, dict]:
+    """Обучить на заголовках train и оценить пары train и validation."""
+    vectorizer, fit_info = fit_tfidf_vocabulary(
+        [train["title"]], vectorizer_params, max_fit_titles, random_seed,
+    )
+    rows = pd.concat([train[list(TEXT_COLUMNS)], validation[list(TEXT_COLUMNS)]])
+    scores, score_info = score_tfidf(rows, vectorizer, batch_size)
+    return vectorizer, scores, fit_info | score_info
 
 
 def load_or_build_tfidf(

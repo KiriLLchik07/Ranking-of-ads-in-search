@@ -1,21 +1,26 @@
-"""Обучение E007, прогнозы и упаковка ответа для Stepik."""
+"""Обучение ранжировщика, прогнозы и упаковка ответа для Stepik."""
 
 import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
+from math import isclose
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+import joblib
 import pandas as pd
 from catboost import CatBoostRanker, Pool
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 from pack_submission import CANDIDATE_KEY, align_predictions
 from src.features import BASE_FEATURES, KEY_COLUMNS
 from src.history_features import HISTORY_COLUMNS
 from src.prepare import check_train_source, file_sha256
-from src.text_features import TEXT_COLUMNS
+from src.text_features import LOCAL_IDF_COVERAGE, TEXT_COLUMNS
+from src.tfidf_features import TFIDF_FEATURE, fit_tfidf_vocabulary, score_tfidf
 from src.train import (
     CAT_COLUMNS,
     catboost_pool,
@@ -31,6 +36,7 @@ TRAIN_DAYS = (0, 1, 2, 3, 4)
 TEST_DAYS = (8, 9, 10, 11, 12)
 INPUT_COLUMNS = [*KEY_COLUMNS, *BASE_FEATURES, *HISTORY_COLUMNS, *TEXT_COLUMNS]
 SUBMISSIONS = Path("artifacts/submissions")
+ACCEPTED_RUNS = {"E007": "E007", "E026": "E026-stepik"}
 
 # До добавления хеша в fit/metrics.json сохранились два полных прогона и пилот.
 # Копия принятой модели для повторного инференса содержит только model.cbm.
@@ -67,6 +73,13 @@ def load_fitted_model(fit: Path, config: dict, pilot: bool) -> CatBoostRanker:
     model = CatBoostRanker().load_model(path)
     params = model_parameters(config, pilot)
     actual = model.get_params()
+    # CatBoost округляет шаг обучения при сохранении параметров в CBM.
+    actual_rate = actual.get("learning_rate")
+    expected_rate = params.get("learning_rate")
+    if actual_rate is not None and expected_rate is not None and isclose(
+        actual_rate, expected_rate, rel_tol=1e-9,
+    ):
+        actual["learning_rate"] = expected_rate
     if (
         model.feature_names_ != config["features"]
         or model.tree_count_ != params["iterations"]
@@ -74,6 +87,34 @@ def load_fitted_model(fit: Path, config: dict, pilot: bool) -> CatBoostRanker:
     ):
         raise ValueError("Модель не соответствует конфигурации")
     return model
+
+
+def training_subset(rows: pd.DataFrame, pilot: bool, seed: int) -> pd.DataFrame:
+    rows = informative_searches(rows)
+    return sample_searches(rows, 256, seed) if pilot else rows
+
+
+def training_titles(cache: Path, pilot: bool, seed: int) -> Iterator[pd.Series]:
+    """Читать заголовки только из выдач, на которых обучается ранжировщик."""
+    seen: set[str] = set()
+    for day in TRAIN_DAYS:
+        rows = load_day(cache, day, ["search_id", "title", "target"], seen)
+        yield training_subset(rows, pilot, seed)["title"]
+
+
+def submission_features(
+    rows: pd.DataFrame, config: dict, vectorizer: TfidfVectorizer | None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if vectorizer is not None:
+        scores, _ = score_tfidf(rows, vectorizer, config["tfidf"]["batch_size"])
+        rows = rows.assign(**{TFIDF_FEATURE: scores})
+    return make_rank_features(
+        rows,
+        include_history=True,
+        include_text=True,
+        include_tfidf=vectorizer is not None,
+        include_local_idf=LOCAL_IDF_COVERAGE in config["features"],
+    )
 
 
 def refit_model(
@@ -90,18 +131,26 @@ def refit_model(
         return model
 
     params = model_parameters(config, pilot)
+    vectorizer = None
+    tfidf_info = None
+    if TFIDF_FEATURE in config["features"]:
+        settings = config["tfidf"]
+        started = perf_counter()
+        vectorizer, tfidf_info = fit_tfidf_vocabulary(
+            training_titles(cache, pilot, params["random_seed"]),
+            settings["vectorizer"], settings.get("max_fit_titles"), settings["random_seed"],
+        )
+        tfidf_info["fit_seconds"] = perf_counter() - started
+        print(f"TF-IDF: {tfidf_info}", flush=True)
+
     feature_parts = []
     label_parts = []
     day_counts = []
     for day in TRAIN_DAYS:
         rows = load_day(cache, day, [*INPUT_COLUMNS, "target"], seen)
         before_filter = len(rows)
-        rows = informative_searches(rows)
-        if pilot:
-            rows = sample_searches(rows, 256, params["random_seed"])
-        ordered, features = make_rank_features(
-            rows, include_history=True, include_text=True
-        )
+        rows = training_subset(rows, pilot, params["random_seed"])
+        ordered, features = submission_features(rows, config, vectorizer)
         feature_parts.append(features[config["features"]])
         label_parts.append(ordered[["search_id", "target"]])
         day_counts.append({
@@ -137,6 +186,10 @@ def refit_model(
             "training_seconds": duration,
             "model_parameters": model.get_all_params() | params,
         }
+        if vectorizer is not None:
+            path = staging / "vectorizer.joblib"
+            joblib.dump(vectorizer, path, compress=1)
+            stats["tfidf"] = tfidf_info | {"sha256": file_sha256(path)}
         (staging / "metrics.json").write_text(
             json.dumps(stats, indent=2) + "\n", encoding="utf-8"
         )
@@ -145,19 +198,20 @@ def refit_model(
 
 
 def predict_test(
-    model: CatBoostRanker, config: dict, pilot: bool, seen: set[str]
+    model: CatBoostRanker, config: dict, pilot: bool, seen: set[str], *,
+    vectorizer: TfidfVectorizer | None = None,
 ) -> pd.DataFrame:
     """Посчитать скор каждого кандидата, сохраняя целые выдачи."""
     cache = Path(config["prepared_train"]).with_name("test")
+    if TFIDF_FEATURE in model.feature_names_ and vectorizer is None:
+        raise ValueError("Для прогноза нужна обученная модель TF-IDF")
     params = config["model_parameters"]
     predictions = []
     for day in TEST_DAYS:
         rows = load_day(cache, day, INPUT_COLUMNS, seen)
         if pilot:
             rows = sample_searches(rows, 128, params["random_seed"])
-        ordered, features = make_rank_features(
-            rows, include_history=True, include_text=True
-        )
+        ordered, features = submission_features(rows, config, vectorizer)
         pool = Pool(
             features[model.feature_names_], cat_features=list(CAT_COLUMNS)
         )
@@ -190,7 +244,15 @@ def build_submission(
             file.write(raw_config)
     seen: set[str] = set()
     model = refit_model(config, output, pilot, seen, saved_fit=saved_fit)
-    predictions = predict_test(model, config, pilot, seen)
+    vectorizer = None
+    if TFIDF_FEATURE in config["features"]:
+        fit = saved_fit if saved_fit is not None else output / "fit"
+        stats = json.loads((fit / "metrics.json").read_bytes())
+        path = fit / "vectorizer.joblib"
+        if file_sha256(path) != stats["tfidf"]["sha256"]:
+            raise ValueError("SHA-256 словаря TF-IDF не совпадает с метриками обучения")
+        vectorizer = joblib.load(path)
+    predictions = predict_test(model, config, pilot, seen, vectorizer=vectorizer)
     keys = pd.read_csv(
         template, usecols=CANDIDATE_KEY,
         dtype=dict.fromkeys(CANDIDATE_KEY, "string"), keep_default_na=False,
@@ -213,15 +275,21 @@ def main() -> None:
     parser.add_argument("--template", type=Path, default=Path("data/sample_submission.csv"))
     parser.add_argument("--output", type=Path, help="Каталог нового прогона")
     parser.add_argument("--pilot", action="store_true")
-    parser.add_argument("--replay", action="store_true", help="Загрузить принятую модель E007")
+    parser.add_argument("--replay", action="store_true", help="Загрузить принятую модель из конфигурации")
     parser.add_argument("--pack", action="store_true", help="Запустить штатный упаковщик TXT")
     args = parser.parse_args()
     if args.pilot and (args.replay or args.pack):
         parser.error("--pilot нельзя сочетать с --replay или --pack")
-    saved_fit = SUBMISSIONS / "E007/fit" if args.replay else None
-    if saved_fit is not None and not (saved_fit / "model.cbm").is_file():
-        parser.error(f"Нужна сохранённая модель E007 в {saved_fit / 'model.cbm'}")
-    run_name = "E007-replay" if args.replay else "E007-repro"
+    experiment = json.loads(args.config.read_bytes())["experiment_id"]
+    saved_fit = None
+    if args.replay:
+        accepted = ACCEPTED_RUNS.get(experiment)
+        if accepted is None:
+            parser.error(f"Для {experiment} не указан каталог принятой модели")
+        saved_fit = SUBMISSIONS / accepted / "fit"
+        if not (saved_fit / "model.cbm").is_file():
+            parser.error(f"Нужна сохранённая модель в {saved_fit / 'model.cbm'}")
+    run_name = f"{experiment}-replay" if args.replay else f"{experiment}-repro"
     output = args.output or SUBMISSIONS / run_name
     packed = output / "submission-top10.txt"
     if args.pack and packed.exists():
