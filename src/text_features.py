@@ -2,12 +2,18 @@
 
 import re
 import unicodedata
+from collections import Counter
+from math import fsum, log
 
 import numpy as np
 import pandas as pd
 
 
 TEXT_COLUMNS = ("query", "title")
+LOCAL_IDF_COVERAGE = "query_local_idf_coverage"
+TITLE_WORD_COVERAGE = "title_word_coverage"
+QUERY_BIGRAM_COVERAGE = "query_bigram_coverage"
+EXTRA_TEXT_FEATURES = (TITLE_WORD_COVERAGE, QUERY_BIGRAM_COVERAGE)
 TEXT_FEATURES = (
     "query_is_empty",
     "title_is_empty",
@@ -82,7 +88,42 @@ def _describe_text(text: str) -> tuple[int, set[str], set[str], set[str]]:
     return len(tokens), words, numbers, models
 
 
-def build_text_features(candidates: pd.DataFrame) -> pd.DataFrame:
+def _local_idf_coverage(
+    candidates: pd.DataFrame,
+    query_ids: np.ndarray,
+    title_ids: np.ndarray,
+    words: list[set[str]],
+    coverage: np.ndarray,
+) -> np.ndarray:
+    """Взвесить покрытие по частотам слов среди заголовков одной выдачи."""
+    result = coverage.copy()
+    for positions in candidates.groupby("search_id", sort=False).indices.values():
+        titles = [words[title_ids[position]] for position in positions]
+        count = sum(bool(title) for title in titles)
+        if count <= 1:
+            continue
+        frequencies: Counter[str] = Counter()
+        for title in titles:
+            frequencies.update(title)
+        weights = {}
+        for query in set(query_ids[positions]):
+            weights[query] = {
+                token: log((count + 1) / (frequencies[token] + 1)) + 1
+                for token in words[query]
+            }
+        totals = {query: fsum(values.values()) for query, values in weights.items()}
+        for position, title in zip(positions, titles, strict=True):
+            query = query_ids[position]
+            if totals[query] and title:
+                matched = title & words[query]
+                result[position] = fsum(weights[query][token] for token in matched) / totals[query]
+    return result
+
+
+def build_text_features(
+    candidates: pd.DataFrame, *, include_local_idf: bool = False,
+    extra_features: tuple[str, ...] = (),
+) -> pd.DataFrame:
     """Вернуть признаки для целых выдач в исходном порядке строк."""
     raw = pd.concat(
         [candidates[name] for name in TEXT_COLUMNS], ignore_index=True
@@ -105,17 +146,30 @@ def build_text_features(candidates: pd.DataFrame) -> pd.DataFrame:
     )
     matches = np.zeros((len(pairs), 4), dtype=np.float32)
     matches[:, 0] = np.nan
+    extra = {name: np.full(len(pairs), np.nan, dtype=np.float32) for name in extra_features}
+    bigrams = []
+    if QUERY_BIGRAM_COVERAGE in extra:
+        for text in texts:
+            tokens = text.split()
+            bigrams.append(set(zip(tokens, tokens[1:])))
     for row, (query, title) in enumerate(pairs):
         _, query_words, query_numbers, query_models = text_data[query]
         _, title_words, title_numbers, title_models = text_data[title]
         if query_words and title_words:
-            coverage = len(query_words & title_words) / len(query_words)
+            common = len(query_words & title_words)
+            coverage = common / len(query_words)
             phrase = f" {texts[query]} " in f" {texts[title]} "
             matches[row] = (
                 coverage, phrase,
                 len(query_numbers & title_numbers),
                 len(query_models & title_models),
             )
+            if TITLE_WORD_COVERAGE in extra:
+                extra[TITLE_WORD_COVERAGE][row] = common / len(title_words)
+            if bigrams and bigrams[query]:
+                extra[QUERY_BIGRAM_COVERAGE][row] = (
+                    len(bigrams[query] & bigrams[title]) / len(bigrams[query])
+                )
 
     coverage, phrase, number_matches, model_matches = matches[inverse].T
     features = pd.DataFrame({
@@ -136,4 +190,10 @@ def build_text_features(candidates: pd.DataFrame) -> pd.DataFrame:
     features["text_match_rank"] = by_search.rank(
         method="dense", ascending=False
     )
+    if include_local_idf:
+        features[LOCAL_IDF_COVERAGE] = _local_idf_coverage(
+            candidates, query_ids, title_ids, [info[1] for info in text_data], coverage
+        )
+    for column, scores in extra.items():
+        features[column] = scores[inverse]
     return features
